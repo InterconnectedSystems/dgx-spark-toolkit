@@ -1,0 +1,12 @@
+[Unit]
+Description=DGX Spark Private DAC Read-Only Node Memory & GPU Reporter
+After=network-online.target
+
+[Service]
+EnvironmentFile=-%h/.config/dgx-spark-toolkit/cluster.env
+ExecStart=/usr/bin/python3 %h/.local/bin/spark-node-mem-agent
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Sample the local GB10 clock. Use --test for a short controlled load during idle time."""
+import argparse
+import concurrent.futures
+import ctypes as ct
+import json
+import os
+import socket
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOST = socket.gethostname().split('.')[0]
+_ENV_NODES = os.environ.get('SPARK_NODES', '').strip()
+NODES = tuple(n.strip() for n in _ENV_NODES.split(',') if n.strip()) if _ENV_NODES else (
+    os.environ.get('SPARK_NODE1_HOST', HOST),
+    os.environ.get('SPARK_NODE2_HOST', 'spark-node2'),
+)
+PEER_USER = os.environ.get('SPARK_PEER_USER', os.environ.get('USER', 'ubuntu'))
+PEER_IPS = (
+    os.environ.get('SPARK_NODE1_DAC_IP', '10.77.0.1'),
+    os.environ.get('SPARK_NODE2_DAC_IP', '10.77.0.2'),
+)
+PEER_SSH_KEY = os.environ.get('SPARK_PEER_SSH_KEY', str(Path.home() / '.ssh/id_ed25519_spark_peer'))
+FIELDS = ('name,clocks.sm,utilization.gpu,power.draw,temperature.gpu,'
+          'clocks_event_reasons.hw_thermal_slowdown,clocks_event_reasons.sw_thermal_slowdown,'
+          'clocks_event_reasons.sw_power_cap,clocks_event_reasons.hw_power_brake_slowdown')
+
+
+def sample():
+    raw = subprocess.check_output(
+        ['nvidia-smi', '-i', '0', '--query-gpu=' + FIELDS, '--format=csv,noheader,nounits'],
+        timeout=5, text=True, stderr=subprocess.STDOUT)
+    name, mhz, util, watts, temp, *flags = [x.strip() for x in raw.strip().split(',')]
+    if 'GB10' not in name:
+        raise ValueError('Expected a DGX Spark GB10')
+    limits = [kind for kind, flag in zip(('HW thermal', 'SW thermal', 'power cap', 'power brake'), flags)
+              if flag == 'Active']
+    return dict(mhz=int(mhz), util=int(util), watts=float(watts), temp=int(temp), limits=limits)
+
+
+def compute():
+    # Same 2048-square FP32 SGEMM workload as the recovery baseline.
+    cuda = ct.CDLL('/usr/local/cuda/lib64/libcudart.so')
+    blas = ct.CDLL('/usr/local/cuda/lib64/libcublas.so')
+    def check(code, op):
+        if code:
+            raise RuntimeError(f'{op} returned {code}')
+    free, total = ct.c_size_t(), ct.c_size_t()
+    check(cuda.cudaMemGetInfo(ct.byref(free), ct.byref(total)), 'cudaMemGetInfo')
+    if free.value < 768 * 2**20:
+        raise RuntimeError('less than 768 MiB CUDA memory available, skipping test')
+    handle = ct.c_void_p()
+    check(blas.cublasCreate_v2(ct.byref(handle)), 'cublasCreate')
+    n = 2048
+    a, b, c = buffers = [ct.c_void_p() for _ in range(3)]
+    one, zero = ct.c_float(1), ct.c_float(0)
+    def batch():
+        for _ in range(24):
+            check(blas.cublasSgemm_v2(handle, 0, 0, n, n, n, ct.byref(one), a, n, b, n,
+                                      ct.byref(zero), c, n), 'cublasSgemm')
+        check(cuda.cudaDeviceSynchronize(), 'cudaDeviceSynchronize')
+    try:
+        for x in buffers:
+            check(cuda.cudaMalloc(ct.byref(x), 4*n*n), 'cudaMalloc')
+            check(cuda.cudaMemset(x, 0x3c, 4*n*n), 'cudaMemset')
+        batch()
+        rows = []
+        for _ in range(4):
+            start = time.monotonic()
+            count = 0
+            while time.monotonic() - start < 1.1:
+                batch()
+                count += 24
+            elapsed = time.monotonic() - start
+            rows.append(dict(sample(), tflops=round(count * 2*n**3 / elapsed / 1e12, 3)))
+        return rows
+    finally:
+        blas.cublasDestroy_v2(handle)
+        for x in buffers:
+            if x.value:
+                cuda.cudaFree(x)
+
+
+def classify(rows, test):
+    # Empirical screening bands for these two Sparks, not manufacturer limits.
+    busy = rows if test else [r for r in rows if r['util'] >= 70]
+    if len(busy) < 3:
+        return 'IDLE / INCONCLUSIVE', 2, 'Run --test when free, or sample during generation.'
+    low = sum(r['mhz'] < 1000 for r in busy)
+    if low >= 0.75 * len(busy):
+        if test:
+            return 'LOW CLOCK', 1, 'Matches the low-clock range. Check power and cooling, then repeat when idle.'
+        return 'LOW CLOCK SUSPECTED', 1, 'Confirm with --test when idle. Worker polling can look busy.'
+    if statistics.median(r['mhz'] for r in busy) < 1800 or low >= 2:
+        return 'CHECK', 1, 'Below the usual range or unstable. Repeat under controlled load.'
+    return 'OK', 0, 'No sustained low clock observed under this load.'
+
+
+def local(test):
+    first = sample()
+    if test:
+        rows = compute()
+    else:
+        rows = [first]
+        for _ in range(4):
+            time.sleep(1)
+            rows.append(sample())
+    status, code, note = classify(rows, test)
+    return dict(host=HOST, mode='compute' if test else 'passive', status=status, code=code,
+                note=note, samples=rows)
+
+
+def check_node(host, test):
+    try:
+        if host == HOST:
+            return local(test)
+        command = ['ssh', '-oBatchMode=yes', '-oStrictHostKeyChecking=accept-new', '-oConnectTimeout=4']
+        if Path(PEER_SSH_KEY).is_file():
+            command.extend(['-i', PEER_SSH_KEY])
+        peer_ip = PEER_IPS[NODES.index(host)] if host in NODES else host
+        command.extend([f'{PEER_USER}@{peer_ip}',
+                        '~/.local/bin/spark-gpu-check', '--json'])
+        if test:
+            command.append('--test')
+        p = subprocess.run(command, capture_output=True, text=True, timeout=35)
+        if not p.stdout.strip():
+            raise RuntimeError('Peer unavailable via trusted SSH. Run spark-gpu-check locally on that Spark.')
+        result = json.loads(p.stdout)
+        if result.get('host') != host or p.returncode != result.get('code'):
+            raise RuntimeError('Unexpected peer response')
+        return result
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        return dict(host=host, status='ERROR', code=3, note=str(exc), samples=[])
+
+
+def display(result):
+    print(f"{result['host']}   {result['status']}")
+    rows = result['samples']
+    if rows:
+        clocks = [s['mhz'] for s in rows]
+        print(f"  SM clock {statistics.median(clocks):.0f} MHz median ({min(clocks)}–{max(clocks)})"
+              f"   GPU {statistics.median(s['util'] for s in rows):.0f}% median"
+              f"   {max(s['temp'] for s in rows)} °C peak"
+              f"   {statistics.median(s['watts'] for s in rows):.1f} W median")
+        if result['mode']=='compute':
+            print(f"  FP32 {statistics.median(s['tflops'] for s in rows):.2f} TFLOPS median")
+        limits = sorted({k for r in rows for k in r['limits']})
+        if limits:
+            print('  Clock event flags observed: '+', '.join(limits))
+    print('  '+result['note'])
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+        epilog='Exit codes: 0 OK, 1 check clocks, 2 insufficient load, 3 execution error.')
+    p.add_argument('--test', action='store_true', help='apply about 5 seconds of GPU load. Use when idle.')
+    p.add_argument('--both', action='store_true', help='also check the peer over existing SSH. Run from Spark 1.')
+    p.add_argument('--json', action='store_true', help='emit records including individual samples')
+    args = p.parse_args()
+    if args.both and HOST not in NODES:
+        p.error('Unknown cluster hostname')
+    if not args.json:
+        print('Running short FP32 load test…' if args.test else 'Sampling GPU clocks for 4 seconds…', flush=True)
+    if args.test:
+        os.environ['CUDA_CACHE_DISABLE']='1'
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(check_node,h,args.test) for h in (NODES if args.both else [HOST])]
+        results = [job.result() for job in jobs]
+    if args.json:
+        print(json.dumps(results if args.both else results[0]))
+    else:
+        for r in results:
+            display(r)
+    return next((c for c in [3,1,2] if any(r['code']==c for r in results)),0)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

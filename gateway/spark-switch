@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Operator CLI for the DGX Spark Multi-Model Switcher & On-Demand Gateway."""
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_LOCAL_REG = os.path.join(SCRIPT_DIR, "models.json")
+_EXAMPLE_REG = os.path.join(SCRIPT_DIR, "models.example.json")
+REGISTRY = os.environ.get("SPARK_MODELS_FILE", _LOCAL_REG if os.path.exists(_LOCAL_REG) else _EXAMPLE_REG)
+GATEWAY = os.environ.get("SPARK_GATEWAY_URL", "http://127.0.0.1:4000").rstrip("/")
+KEY_PATH = os.environ.get("SPARK_KEY_PATH", os.path.expanduser("~/.config/spark-local/inference.key"))
+
+
+def load_key() -> str:
+    try:
+        with open(KEY_PATH, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError as exc:
+        sys.exit(f"ERROR: Cannot read API key {KEY_PATH}: {exc}")
+
+
+def api_call(method: str, path: str, body: dict | None = None, timeout: float = 480.0, auth: bool = True) -> tuple[int, dict]:
+    headers = {"Content-Type": "application/json"}
+    if auth:
+        headers["Authorization"] = f"Bearer {load_key()}"
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(GATEWAY + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, {"error": {"message": raw}}
+    except Exception as exc:
+        sys.exit(f"ERROR: Cannot reach spark-gateway at {GATEWAY}: {exc}")
+
+
+def fmt_ctx(n) -> str:
+    if not n:
+        return "-"
+    n = int(n)
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    return f"{n // 1000}K"
+
+
+def cmd_status():
+    code, st = api_call("GET", "/spark/status", timeout=5.0)
+    if code != 200:
+        sys.exit(f"ERROR HTTP {code}: {st}")
+    idle_s = st.get("idle_timeout_s", 0)
+    if idle_s and idle_s > 0:
+        rem = st.get("idle_remaining_s")
+        idle_str = f"{int(idle_s // 60)}m ({int(idle_s)}s)" + (f", {rem}s remaining" if rem is not None else "")
+    else:
+        idle_str = "off (paused)"
+    print(f"Gateway:  {GATEWAY}")
+    print(f"State:    {st['state']} | Active: {st.get('active_model') or 'none'} | Leases: {st.get('active_leases', 0)} | Waiting: {st.get('waiting_requests', 0)}")
+    print(f"Idle:     {idle_str}")
+    if st.get("last_error"):
+        print(f"Last err: {st['last_error']}")
+    print()
+
+    reg = json.load(open(REGISTRY, "r", encoding="utf-8"))
+    state_by_id = {m["id"]: m["spark_state"] for m in st.get("models", [])}
+    print(f"{'STATE':<10} {'MODEL ID':<24} {'CTX':<7} {'NODES':<6} {'VERIFIED':<9} {'ENABLED':<8} ALIASES")
+    print("-" * 88)
+    for m in reg.get("models", []):
+        mid = m["id"]
+        enabled = bool(m.get("enabled", False))
+        mstate = state_by_id.get(mid, "disabled" if not enabled else "unloaded")
+        nodes = f"{len(m.get('nodes', []))}x"
+        ver = "live" if m.get("verified_live") else "staged"
+        aliases = ", ".join(m.get("aliases", []))
+        print(f"{mstate:<10} {mid:<24} {fmt_ctx(m.get('context_length')):<7} {nodes:<6} {ver:<9} {'yes' if enabled else 'no':<8} {aliases}")
+
+
+def cmd_use(target: str):
+    print(f"Switching gateway to '{target}' (this stops any idle model and waits for readiness)...", flush=True)
+    t0 = time.monotonic()
+    code, res = api_call("POST", "/spark/switch", {"model": target, "wait": True}, timeout=1860.0)
+    dt = time.monotonic() - t0
+    if code != 200:
+        msg = (res.get("error") or {}).get("message") or str(res)
+        sys.exit(f"ERROR HTTP {code} ({dt:.1f}s): {msg}")
+    print(f"READY: {res.get('active_model')} ({res.get('state')}) in {dt:.1f}s")
+
+
+def cmd_unload(force: bool):
+    code, res = api_call("POST", "/spark/unload", {"force": force}, timeout=180.0)
+    if code != 200:
+        msg = (res.get("error") or {}).get("message") or str(res)
+        sys.exit(f"ERROR HTTP {code}: {msg}")
+    print(f"UNLOADED: state={res.get('state')} active={res.get('active_model') or 'none'}")
+
+
+def cmd_idle(arg: str):
+    if arg.lower() in ("off", "0", "disable", "none"):
+        sec = 0
+    else:
+        try:
+            mins = float(arg)
+            if mins < 0:
+                raise ValueError
+            sec = int(round(mins * 60))
+        except ValueError:
+            sys.exit("Usage: spark-switch idle <minutes|off>")
+    # Persist in tools/models.json
+    reg = json.load(open(REGISTRY, "r", encoding="utf-8"))
+    reg["default_idle_timeout_s"] = sec
+    tmp = REGISTRY + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(reg, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, REGISTRY)
+    code, res = api_call("POST", "/spark/config", {"idle_timeout_s": sec}, timeout=10.0)
+    if code != 200:
+        sys.exit(f"ERROR HTTP {code}: {res}")
+    if sec == 0:
+        print("Idle auto-unload: OFF (persisted)")
+    else:
+        print(f"Idle auto-unload: {sec // 60} min ({sec}s) (persisted)")
+
+
+def cmd_toggle(target: str, enable: bool):
+    reg = json.load(open(REGISTRY, "r", encoding="utf-8"))
+    found = None
+    for m in reg.get("models", []):
+        names = [m["id"], m.get("backend_model_id", "")] + list(m.get("aliases", []))
+        if target in names or target.lower() in [n.lower() for n in names]:
+            m["enabled"] = enable
+            found = m["id"]
+            break
+    if not found:
+        sys.exit(f"Unknown model: {target}")
+    tmp = REGISTRY + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(reg, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, REGISTRY)
+    code, _ = api_call("POST", "/spark/reload", {}, timeout=10.0)
+    if code != 200:
+        sys.exit(f"ERROR reloading gateway: HTTP {code}")
+    print(f"{'Enabled' if enable else 'Disabled'} {found} and reloaded gateway.")
+
+
+def cmd_test():
+    # 1. Unauthenticated /v1/models must be 401
+    code, _ = api_call("GET", "/v1/models", timeout=5.0, auth=False)
+    assert code == 401, f"Expected 401 without auth, got {code}"
+    print("PASS unauthenticated /v1/models rejected (HTTP 401)")
+
+    # 2. /health 200
+    code, h = api_call("GET", "/health", timeout=5.0, auth=False)
+    assert code == 200 and h.get("status") == "ok", f"Bad /health: {code} {h}"
+    active = h.get("active_model")
+    print(f"PASS /health ok (state={h.get('state')}, active={active})")
+
+    # 3. Authenticated /v1/models lists catalog without loading
+    code, ml = api_call("GET", "/v1/models", timeout=5.0, auth=True)
+    assert code == 200 and ml.get("data"), f"Bad /v1/models: {code} {ml}"
+    ids = [m["id"] for m in ml["data"]]
+    print(f"PASS /v1/models returned {len(ids)} enabled model(s): {', '.join(ids)}")
+
+    # 4. Unknown model rejected with 404
+    code, _ = api_call("POST", "/v1/chat/completions", {"model": "nonexistent-model-xyz", "messages": [{"role": "user", "content": "hi"}]}, timeout=10.0)
+    assert code == 404, f"Expected 404 for unknown model, got {code}"
+    print("PASS unknown model rejected (HTTP 404)")
+
+    if not active:
+        print("INFO no model currently loaded; skipping live chat smoke test to avoid cold start.")
+        return
+
+    # 5. Live non-disruptive streaming chat via gateway against currently active model
+    req = urllib.request.Request(
+        GATEWAY + "/v1/chat/completions",
+        data=json.dumps({
+            "model": active,
+            "messages": [{"role": "user", "content": "Reply with only OK."}],
+            "max_tokens": 128,
+            "temperature": 0.0,
+            "stream": True,
+        }).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {load_key()}"},
+        method="POST",
+    )
+    t0 = time.monotonic()
+    chunks = 0
+    done = False
+    with urllib.request.urlopen(req, timeout=60.0) as resp:
+        assert resp.status == 200
+        for raw in resp:
+            if raw.startswith(b"data:"):
+                val = raw[5:].strip()
+                if val == b"[DONE]":
+                    done = True
+                    break
+                chunks += 1
+    assert done and chunks > 0, f"Incomplete stream: chunks={chunks} done={done}"
+    print(f"PASS live streamed /v1/chat/completions via gateway ({active}, {chunks} chunks, {time.monotonic() - t0:.2f}s)")
+
+    # 6. Live Responses API check (including max_output_tokens -> incomplete check)
+    code, r = api_call("POST", "/v1/responses", {
+        "model": active,
+        "input": "Reply with only OK.",
+        "max_output_tokens": 128,
+        "stream": False,
+    }, timeout=60.0)
+    assert code == 200 and r.get("object") == "response", f"Bad /v1/responses: {code} {r}"
+    print(f"PASS live /v1/responses via gateway (status={r.get('status')})")
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else "status"
+    if cmd in ("status", "list", "ls"):
+        cmd_status()
+    elif cmd in ("use", "switch") and len(args) == 2:
+        cmd_use(args[1])
+    elif cmd == "unload":
+        cmd_unload("--force" in args[1:])
+    elif cmd == "idle" and len(args) == 2:
+        cmd_idle(args[1])
+    elif cmd == "enable" and len(args) == 2:
+        cmd_toggle(args[1], True)
+    elif cmd == "disable" and len(args) == 2:
+        cmd_toggle(args[1], False)
+    elif cmd == "test":
+        cmd_test()
+    else:
+        print(
+            "Usage: spark-switch <command>\n"
+            "  status                 Show gateway state, leases, idle timer, and model catalog\n"
+            "  use <model|alias>      Switch active model on demand and wait until ready\n"
+            "  unload [--force]       Stop active model cleanly to free cluster RAM\n"
+            "  idle <minutes|off>     Set automatic idle-unload timeout (e.g. 15 or off)\n"
+            "  enable|disable <model> Show/hide a model in /v1/models without restarting\n"
+            "  test                   Run live non-disruptive gateway verification",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

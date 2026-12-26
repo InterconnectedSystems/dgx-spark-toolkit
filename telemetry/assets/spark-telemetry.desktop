@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=DGX Spark Telemetry
+Comment=Cross-engine live tokens/sec, MTP speculation, GPU, Dual-Rail RoCE, memory, and prompt telemetry for DGX Spark clusters
+Exec=__HOME__/.local/bin/spark-telemetry-gui
+Icon=spark-telemetry
+Terminal=false
+Categories=System;Monitor;Utility;
+StartupNotify=true
+Keywords=spark;dgx;gpu;tokens;telemetry;vllm;warpgrid;llamacpp;sglang;rdma;roce;

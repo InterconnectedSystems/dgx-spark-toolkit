@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "default_idle_timeout_s": 0,
+  "recommended_idle_timeout_s": 900,
+  "switch_wait_timeout_s": 120,
+  "max_waiting_requests": 8,
+  "models": [
+    {
+      "id": "GLM-5.3-Flash",
+      "aliases": [
+        "glm-fp4",
+        "glm53",
+        "glm-5.3"
+      ],
+      "backend_model_id": "GLM-5.3-Flash",
+      "description": "2-node FP4 multimodal reasoning & coding model (vLLM Docker b12x, FP8 KV, MTP k=5)",
+      "runtime": "vllm-glm53",
+      "nodes": [
+        "spark-node1",
+        "spark-node2"
+      ],
+      "port": 8000,
+      "exclusive": true,
+      "context_length": 750000,
+      "startup_timeout_s": 1800,
+      "enabled": true,
+      "verified_live": true,
+      "model_dir": "/path/to/models/GLM-5.3-Flash-FP4-Local"
+    },
+    {
+      "id": "DeepSeek-V4.1-Flash",
+      "aliases": [
+        "deepseek"
+      ],
+      "backend_model_id": "DeepSeek-V4.1-Flash",
+      "description": "2-node reasoning & coding model (WarpGrid EXL3, 256K context, DSpark k=5)",
+      "runtime": "warpgrid-deepseek",
+      "nodes": [
+        "spark-node1",
+        "spark-node2"
+      ],
+      "port": 8000,
+      "exclusive": true,
+      "context_length": 262144,
+      "startup_timeout_s": 360,
+      "enabled": true,
+      "verified_live": true,
+      "model_dir": "/path/to/models/DeepSeek-V4.1-Flash-EXL3"
+    },
+    {
+      "id": "Local-SingleNode-Model",
+      "aliases": [
+        "single-node"
+      ],
+      "backend_model_id": "Local-SingleNode-Model",
+      "description": "Example 1-node model (runs on Node 1 only, leaving Node 2 free)",
+      "runtime": "warpgrid-tp1",
+      "nodes": [
+        "spark-node1"
+      ],
+      "port": 8000,
+      "exclusive": true,
+      "context_length": 131072,
+      "startup_timeout_s": 180,
+      "enabled": false,
+      "verified_live": false,
+      "model_dir": "/path/to/models/Local-SingleNode-Model"
+    }
+  ]
+}

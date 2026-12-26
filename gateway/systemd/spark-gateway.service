@@ -1,0 +1,12 @@
+[Unit]
+Description=DGX Spark Multi-Model Switcher & On-Demand OpenAI Gateway (127.0.0.1:4000)
+After=default.target
+
+[Service]
+EnvironmentFile=-%h/.config/dgx-spark-toolkit/cluster.env
+ExecStart=/usr/bin/python3 %h/.local/bin/spark-gateway
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

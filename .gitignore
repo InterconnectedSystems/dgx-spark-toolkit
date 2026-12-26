@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# Local configs, secrets, keys, certificates, backups, and runtime state
+cluster.env
+.env
+*.env
+*.key
+*.pem
+*.crt
+*.enc
+models.json
+evidence/
+logs/
+*.log
+.DS_Store
+Thumbs.db
