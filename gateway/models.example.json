@@ -6,6 +6,56 @@
   "max_waiting_requests": 8,
   "models": [
     {
+      "id": "Local-OpenAI-Server",
+      "aliases": [
+        "local",
+        "external"
+      ],
+      "backend_model_id": "replace-with-served-model-id",
+      "description": "Proxy an already-running local OpenAI server (vLLM, Ollama, llama.cpp, SGLang) on any port without lifecycle stop/start",
+      "runtime": "external",
+      "nodes": [
+        "spark-node1"
+      ],
+      "host": "127.0.0.1",
+      "port": 8000,
+      "no_auth": false,
+      "exclusive": false,
+      "context_length": 131072,
+      "startup_timeout_s": 15,
+      "enabled": false,
+      "verified_live": false
+    },
+    {
+      "id": "Custom-Command-Model",
+      "aliases": [
+        "custom-cmd"
+      ],
+      "backend_model_id": "Custom-Command-Model",
+      "description": "Example custom launcher/stopper on any custom port (e.g., llama-server, SGLang, TensorFold, PlusTen)",
+      "runtime": "command",
+      "start_cmd": [
+        "bash",
+        "-lc",
+        "echo 'Replace start_cmd with your launcher script' && exit 1"
+      ],
+      "stop_cmd": [
+        "bash",
+        "-lc",
+        "echo 'Replace stop_cmd with your stop script'"
+      ],
+      "nodes": [
+        "spark-node1"
+      ],
+      "port": 8080,
+      "exclusive": true,
+      "context_length": 131072,
+      "startup_timeout_s": 300,
+      "enabled": false,
+      "verified_live": false,
+      "model_dir": "/path/to/models/Custom-Model"
+    },
+    {
       "id": "GLM-5.3-Flash",
       "aliases": [
         "glm-fp4",
@@ -23,8 +73,8 @@
       "exclusive": true,
       "context_length": 750000,
       "startup_timeout_s": 1800,
-      "enabled": true,
-      "verified_live": true,
+      "enabled": false,
+      "verified_live": false,
       "model_dir": "/path/to/models/GLM-5.3-Flash-FP4-Local"
     },
     {
@@ -43,8 +93,8 @@
       "exclusive": true,
       "context_length": 262144,
       "startup_timeout_s": 360,
-      "enabled": true,
-      "verified_live": true,
+      "enabled": false,
+      "verified_live": false,
       "model_dir": "/path/to/models/DeepSeek-V4.1-Flash-EXL3"
     },
     {

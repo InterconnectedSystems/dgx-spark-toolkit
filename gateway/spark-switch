@@ -2,17 +2,58 @@
 """Operator CLI for the DGX Spark Multi-Model Switcher & On-Demand Gateway."""
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
 import urllib.request
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+def _load_cluster_env() -> None:
+    env_path = os.path.expanduser(os.environ.get("SPARK_CLUSTER_ENV", "~/.config/dgx-spark-toolkit/cluster.env"))
+    try:
+        with open(env_path, "r", encoding="utf-8") as fh:
+            raw_lines = fh.readlines()
+    except OSError:
+        return
+    parsed: dict[str, str] = {}
+    for line in raw_lines:
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        if s.startswith("export "):
+            s = s[7:].strip()
+        k, v = s.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if not k or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+            continue
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+            q = v[0]
+            v = v[1:-1]
+            if q == "'":
+                parsed[k] = v
+                continue
+        v = re.sub(
+            r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+            lambda m: os.environ.get(m.group(1) or m.group(2), parsed.get(m.group(1) or m.group(2), m.group(0))),
+            v,
+        )
+        parsed[k] = v
+    for k, v in parsed.items():
+        if k not in os.environ:
+            os.environ[k] = v
+
+
+_load_cluster_env()
+
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 _LOCAL_REG = os.path.join(SCRIPT_DIR, "models.json")
 _EXAMPLE_REG = os.path.join(SCRIPT_DIR, "models.example.json")
-REGISTRY = os.environ.get("SPARK_MODELS_FILE", _LOCAL_REG if os.path.exists(_LOCAL_REG) else _EXAMPLE_REG)
-GATEWAY = os.environ.get("SPARK_GATEWAY_URL", "http://127.0.0.1:4000").rstrip("/")
-KEY_PATH = os.environ.get("SPARK_KEY_PATH", os.path.expanduser("~/.config/spark-local/inference.key"))
+REGISTRY = os.path.expanduser(os.environ.get("SPARK_MODELS_FILE", _LOCAL_REG if os.path.exists(_LOCAL_REG) else _EXAMPLE_REG))
+_DEFAULT_GW_HOST = os.environ.get("GATEWAY_HOST", "127.0.0.1").strip() or "127.0.0.1"
+_DEFAULT_GW_PORT = os.environ.get("GATEWAY_PORT", "4000").strip() or "4000"
+GATEWAY = (os.environ.get("SPARK_GATEWAY_URL") or f"http://{_DEFAULT_GW_HOST}:{_DEFAULT_GW_PORT}").rstrip("/")
+KEY_PATH = os.path.expanduser(os.environ.get("SPARK_KEY_PATH", "~/.config/spark-local/inference.key"))
 
 
 def load_key() -> str:
@@ -20,7 +61,10 @@ def load_key() -> str:
         with open(KEY_PATH, "r", encoding="utf-8") as fh:
             return fh.read().strip()
     except OSError as exc:
-        sys.exit(f"ERROR: Cannot read API key {KEY_PATH}: {exc}")
+        sys.exit(
+            f"ERROR: Cannot read API key {KEY_PATH}: {exc}\n"
+            f"Run 'bash gateway/install-gateway.sh' to generate a local 0600 key, or set SPARK_KEY_PATH."
+        )
 
 
 def api_call(method: str, path: str, body: dict | None = None, timeout: float = 480.0, auth: bool = True) -> tuple[int, dict]:
@@ -70,16 +114,17 @@ def cmd_status():
 
     reg = json.load(open(REGISTRY, "r", encoding="utf-8"))
     state_by_id = {m["id"]: m["spark_state"] for m in st.get("models", [])}
-    print(f"{'STATE':<10} {'MODEL ID':<24} {'CTX':<7} {'NODES':<6} {'VERIFIED':<9} {'ENABLED':<8} ALIASES")
-    print("-" * 88)
+    print(f"{'STATE':<10} {'MODEL ID':<24} {'PORT':<6} {'CTX':<7} {'NODES':<6} {'VERIFIED':<9} {'ENABLED':<8} ALIASES")
+    print("-" * 96)
     for m in reg.get("models", []):
         mid = m["id"]
         enabled = bool(m.get("enabled", False))
         mstate = state_by_id.get(mid, "disabled" if not enabled else "unloaded")
         nodes = f"{len(m.get('nodes', []))}x"
         ver = "live" if m.get("verified_live") else "staged"
+        port = str(m.get("port", 8000))
         aliases = ", ".join(m.get("aliases", []))
-        print(f"{mstate:<10} {mid:<24} {fmt_ctx(m.get('context_length')):<7} {nodes:<6} {ver:<9} {'yes' if enabled else 'no':<8} {aliases}")
+        print(f"{mstate:<10} {mid:<24} {port:<6} {fmt_ctx(m.get('context_length')):<7} {nodes:<6} {ver:<9} {'yes' if enabled else 'no':<8} {aliases}")
 
 
 def cmd_use(target: str):
@@ -112,7 +157,6 @@ def cmd_idle(arg: str):
             sec = int(round(mins * 60))
         except ValueError:
             sys.exit("Usage: spark-switch idle <minutes|off>")
-    # Persist in tools/models.json
     reg = json.load(open(REGISTRY, "r", encoding="utf-8"))
     reg["default_idle_timeout_s"] = sec
     tmp = REGISTRY + ".tmp"
@@ -151,6 +195,13 @@ def cmd_toggle(target: str, enable: bool):
     print(f"{'Enabled' if enable else 'Disabled'} {found} and reloaded gateway.")
 
 
+def cmd_reload():
+    code, st = api_call("POST", "/spark/reload", {}, timeout=10.0)
+    if code != 200:
+        sys.exit(f"ERROR reloading gateway: HTTP {code} {st}")
+    print(f"Reloaded {REGISTRY} ({len(st.get('models', []))} enabled model(s)).")
+
+
 def cmd_test():
     # 1. Unauthenticated /v1/models must be 401
     code, _ = api_call("GET", "/v1/models", timeout=5.0, auth=False)
@@ -165,9 +216,12 @@ def cmd_test():
 
     # 3. Authenticated /v1/models lists catalog without loading
     code, ml = api_call("GET", "/v1/models", timeout=5.0, auth=True)
-    assert code == 200 and ml.get("data"), f"Bad /v1/models: {code} {ml}"
+    assert code == 200 and isinstance(ml.get("data"), list), f"Bad /v1/models: {code} {ml}"
     ids = [m["id"] for m in ml["data"]]
-    print(f"PASS /v1/models returned {len(ids)} enabled model(s): {', '.join(ids)}")
+    if ids:
+        print(f"PASS /v1/models returned {len(ids)} enabled model(s): {', '.join(ids)}")
+    else:
+        print("INFO /v1/models returned 0 enabled models (edit gateway/models.json and set enabled=true).")
 
     # 4. Unknown model rejected with 404
     code, _ = api_call("POST", "/v1/chat/completions", {"model": "nonexistent-model-xyz", "messages": [{"role": "user", "content": "hi"}]}, timeout=10.0)
@@ -206,7 +260,7 @@ def cmd_test():
     assert done and chunks > 0, f"Incomplete stream: chunks={chunks} done={done}"
     print(f"PASS live streamed /v1/chat/completions via gateway ({active}, {chunks} chunks, {time.monotonic() - t0:.2f}s)")
 
-    # 6. Live Responses API check (including max_output_tokens -> incomplete check)
+    # 6. Live Responses API check
     code, r = api_call("POST", "/v1/responses", {
         "model": active,
         "input": "Reply with only OK.",
@@ -218,7 +272,18 @@ def cmd_test():
 
 
 def main():
-    args = sys.argv[1:]
+    global GATEWAY
+    args = list(sys.argv[1:])
+    while args and args[0] in ("--gateway-url", "--url", "--port"):
+        flag = args.pop(0)
+        if not args:
+            sys.exit(f"ERROR: Missing value after {flag}")
+        val = args.pop(0)
+        if flag == "--port":
+            GATEWAY = f"http://{_DEFAULT_GW_HOST}:{val}"
+        else:
+            GATEWAY = val.rstrip("/")
+
     cmd = args[0] if args else "status"
     if cmd in ("status", "list", "ls"):
         cmd_status()
@@ -232,16 +297,19 @@ def main():
         cmd_toggle(args[1], True)
     elif cmd == "disable" and len(args) == 2:
         cmd_toggle(args[1], False)
+    elif cmd == "reload":
+        cmd_reload()
     elif cmd == "test":
         cmd_test()
     else:
         print(
-            "Usage: spark-switch <command>\n"
+            "Usage: spark-switch [--gateway-url URL | --port PORT] <command>\n"
             "  status                 Show gateway state, leases, idle timer, and model catalog\n"
             "  use <model|alias>      Switch active model on demand and wait until ready\n"
             "  unload [--force]       Stop active model cleanly to free cluster RAM\n"
             "  idle <minutes|off>     Set automatic idle-unload timeout (e.g. 15 or off)\n"
             "  enable|disable <model> Show/hide a model in /v1/models without restarting\n"
+            "  reload                 Reload models.json into the running gateway\n"
             "  test                   Run live non-disruptive gateway verification",
             file=sys.stderr,
         )

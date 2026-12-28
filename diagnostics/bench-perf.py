@@ -9,15 +9,57 @@ Usage:
 import argparse
 import json
 import os
+import re
 import statistics
 import subprocess
+import sys
 import time
 import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-DEFAULT_BASE = os.environ.get("SPARK_GATEWAY_URL", "http://127.0.0.1:8000").rstrip("/")
-DEFAULT_KEY_PATH = Path(os.environ.get("SPARK_KEY_PATH", str(Path.home() / ".config/spark-local/inference.key")))
+
+def _load_cluster_env() -> None:
+    env_path = os.path.expanduser(os.environ.get("SPARK_CLUSTER_ENV", "~/.config/dgx-spark-toolkit/cluster.env"))
+    try:
+        raw_lines = Path(env_path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    parsed: dict[str, str] = {}
+    for line in raw_lines:
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        if s.startswith("export "):
+            s = s[7:].strip()
+        k, v = s.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if not k or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+            continue
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+            q = v[0]
+            v = v[1:-1]
+            if q == "'":
+                parsed[k] = v
+                continue
+        v = re.sub(
+            r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+            lambda m: os.environ.get(m.group(1) or m.group(2), parsed.get(m.group(1) or m.group(2), m.group(0))),
+            v,
+        )
+        parsed[k] = v
+    for k, v in parsed.items():
+        if k not in os.environ:
+            os.environ[k] = v
+
+
+_load_cluster_env()
+
+_GW_HOST = os.environ.get("GATEWAY_HOST", "127.0.0.1").strip() or "127.0.0.1"
+_GW_PORT = os.environ.get("GATEWAY_PORT", "").strip()
+_DEFAULT_FALLBACK = f"http://{_GW_HOST}:{_GW_PORT}" if _GW_PORT else os.environ.get("SPARK_BACKEND_URL", "http://127.0.0.1:8000")
+DEFAULT_BASE = (os.environ.get("SPARK_GATEWAY_URL") or _DEFAULT_FALLBACK).rstrip("/")
+DEFAULT_KEY_PATH = Path(os.path.expanduser(os.environ.get("SPARK_KEY_PATH", str(Path.home() / ".config/spark-local/inference.key"))))
 PROMPT = (
     "Explain in five concise numbered points how direct RDMA over Converged Ethernet "
     "reduces latency for tensor-parallel language model inference between two nodes."
@@ -92,7 +134,13 @@ def main():
     if not model:
         req = urllib.request.Request(f"{base}/v1/models", headers=hdrs)
         with urllib.request.urlopen(req, timeout=15) as r:
-            model = json.load(r)["data"][0]["id"]
+            items = json.load(r).get("data") or []
+        if not items:
+            sys.exit(
+                f"ERROR: {base}/v1/models returned no enabled models.\n"
+                f"Pass --model <id> or enable a model in gateway/models.json first."
+            )
+        model = items[0]["id"]
 
     lines = [
         "# DGX Spark Cluster Benchmark Record (Sanitized)",

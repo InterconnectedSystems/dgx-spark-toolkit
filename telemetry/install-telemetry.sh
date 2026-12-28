@@ -131,10 +131,23 @@ EOF
         echo "PASS: Enabled and restarted spark-node-mem.service on $(hostname -s)."
     fi
 
-    if [[ -f "${HOME}/.bashrc" ]]; then
-        grep -q '\.local/bin' "${HOME}/.bashrc" || echo 'export PATH="$HOME/.local/bin:$PATH"' >> "${HOME}/.bashrc"
+    for rc in "${HOME}/.bashrc" "${HOME}/.zshrc" "${HOME}/.profile"; do
+        if [[ -f "${rc}" ]]; then
+            grep -q '\.local/bin' "${rc}" || echo 'export PATH="$HOME/.local/bin:$PATH"' >> "${rc}"
+        fi
+    done
+
+    if command -v loginctl >/dev/null 2>&1; then
+        local linger
+        linger="$(loginctl show-user "${USER}" -p Linger --value 2>/dev/null || true)"
+        if [[ "${linger}" == "no" && "${INSTALL_AGENT}" -eq 1 ]]; then
+            echo "Tip: Enable user linger so spark-node-mem keeps running after SSH logout:"
+            echo "  sudo loginctl enable-linger ${USER}"
+        fi
     fi
+
     echo "PASS: Installed spark-telemetry CLI + GUI launcher + icon on $(hostname -s)."
+    check_deps
 }
 
 install_peer() {
@@ -144,7 +157,7 @@ install_peer() {
     fi
     echo "Syncing telemetry deck & peer node agent to ${PEER_TARGET}..."
     ssh "${ssh_opts[@]}" "${PEER_TARGET}" \
-        'mkdir -p ~/dgx-spark-toolkit/telemetry/assets ~/dgx-spark-toolkit/telemetry/systemd'
+        'mkdir -p ~/dgx-spark-toolkit/telemetry/assets ~/dgx-spark-toolkit/telemetry/systemd ~/.config/dgx-spark-toolkit'
     scp "${ssh_opts[@]}" \
         "${SCRIPT_DIR}/spark-telemetry.py" \
         "${SCRIPT_DIR}/node-mem-agent.py" \
@@ -157,8 +170,11 @@ install_peer() {
     scp "${ssh_opts[@]}" \
         "${SCRIPT_DIR}/systemd/spark-node-mem.service" \
         "${PEER_TARGET}:~/dgx-spark-toolkit/telemetry/systemd/"
+    if [[ -f "${ENV_FILE}" ]]; then
+        scp "${ssh_opts[@]}" "${ENV_FILE}" "${PEER_TARGET}:~/.config/dgx-spark-toolkit/cluster.env"
+    fi
     ssh "${ssh_opts[@]}" "${PEER_TARGET}" \
-        'bash ~/dgx-spark-toolkit/telemetry/install-telemetry.sh --with-agent && bash ~/dgx-spark-toolkit/telemetry/install-telemetry.sh --check-deps'
+        'bash ~/dgx-spark-toolkit/telemetry/install-telemetry.sh --with-agent'
 }
 
 if [[ "${DO_CHECK_DEPS}" -eq 1 ]]; then

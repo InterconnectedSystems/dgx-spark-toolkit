@@ -8,10 +8,48 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 
-BIND_IP = os.environ.get("NODE_MEM_BIND", "10.77.0.2")
+
+def _load_cluster_env() -> None:
+    env_path = os.path.expanduser(os.environ.get("SPARK_CLUSTER_ENV", "~/.config/dgx-spark-toolkit/cluster.env"))
+    try:
+        raw_lines = Path(env_path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    parsed: dict[str, str] = {}
+    for line in raw_lines:
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        if s.startswith("export "):
+            s = s[7:].strip()
+        k, v = s.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if not k or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+            continue
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+            q = v[0]
+            v = v[1:-1]
+            if q == "'":
+                parsed[k] = v
+                continue
+        v = re.sub(
+            r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+            lambda m: os.environ.get(m.group(1) or m.group(2), parsed.get(m.group(1) or m.group(2), m.group(0))),
+            v,
+        )
+        parsed[k] = v
+    for k, v in parsed.items():
+        if k not in os.environ:
+            os.environ[k] = v
+
+
+_load_cluster_env()
+
+BIND_IP = os.environ.get("NODE_MEM_BIND", os.environ.get("SPARK_NODE2_DAC_IP", "10.77.0.2"))
 BIND_PORT = int(os.environ.get("NODE_MEM_PORT", "4001"))
 
 

@@ -24,21 +24,103 @@ import os
 from pathlib import Path
 import platform
 import re
+import select
+import shlex
 import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 
-KEY_FILE = Path.home() / ".config/spark-local/inference.key"
+
+def _load_cluster_env() -> None:
+    env_path = os.path.expanduser(os.environ.get("SPARK_CLUSTER_ENV", "~/.config/dgx-spark-toolkit/cluster.env"))
+    try:
+        raw_lines = Path(env_path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    parsed: dict[str, str] = {}
+    for line in raw_lines:
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        if s.startswith("export "):
+            s = s[7:].strip()
+        k, v = s.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if not k or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+            continue
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+            q = v[0]
+            v = v[1:-1]
+            if q == "'":
+                parsed[k] = v
+                continue
+        v = re.sub(
+            r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+            lambda m: os.environ.get(m.group(1) or m.group(2), parsed.get(m.group(1) or m.group(2), m.group(0))),
+            v,
+        )
+        parsed[k] = v
+    for k, v in parsed.items():
+        if k not in os.environ:
+            os.environ[k] = v
+
+
+_load_cluster_env()
+
+KEY_FILE = Path(os.path.expanduser(os.environ.get("SPARK_KEY_PATH", str(Path.home() / ".config/spark-local/inference.key"))))
 QUEUE_STATUS_FILE = Path.home() / ".local/state/spark-queue/status"
-DEFAULT_URLS = [
-    os.environ.get("SPARK_TELEMETRY_URL", "").strip(),
-    "http://127.0.0.1:8000",
-    "http://127.0.0.1:4000",
-]
+_GATEWAY_URL_OVERRIDE: str | None = None
+
+
+def _gateway_url() -> str:
+    if _GATEWAY_URL_OVERRIDE:
+        return _GATEWAY_URL_OVERRIDE.rstrip("/")
+    env_gw = os.environ.get("SPARK_GATEWAY_URL", "").strip()
+    if env_gw:
+        return env_gw.rstrip("/")
+    host = os.environ.get("GATEWAY_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    port = os.environ.get("GATEWAY_PORT", "4000").strip() or "4000"
+    return f"http://{host}:{port}"
+
+
+def _default_probe_urls() -> list[str]:
+    gw = _gateway_url()
+    cands = [
+        os.environ.get("SPARK_TELEMETRY_URL", "").strip(),
+        gw,
+        os.environ.get("SPARK_BACKEND_URL", "").strip(),
+        "http://127.0.0.1:8000",
+        "http://127.0.0.1:4000",
+        "http://127.0.0.1:8080",
+        "http://127.0.0.1:11434",
+        "http://127.0.0.1:30000",
+        "http://127.0.0.1:8888",
+        "http://127.0.0.1:8889",
+        "http://127.0.0.1:8199",
+    ]
+    out: list[str] = []
+    for u in cands:
+        u = u.rstrip("/")
+        if u and u not in out:
+            out.append(u)
+    return out
+
+
+def _can_sg_docker() -> bool:
+    """Return True only if current user is a member of the 'docker' group (prevents password prompt hang)."""
+    try:
+        import grp
+        import pwd
+        user = pwd.getpwuid(os.getuid()).pw_name
+        g = grp.getgrnam("docker")
+        return (g.gr_gid in os.getgroups()) or (user in g.gr_mem)
+    except Exception:
+        return False
 
 REQ_RE = re.compile(
     r"^(?P<ts>\w+\s+\d+\s+\d+:\d+:\d+).*?\[warpgrid\]\s+req\s+"
@@ -69,23 +151,34 @@ def _utc_hms_to_local(md: str, hms: str) -> str:
         return hms
 
 
-def _discover_inference_container() -> str | None:
-    """Auto-discover any running inference container (vLLM, llama.cpp, SGLang, Ollama)."""
-    for cmd in (
-        ["docker", "ps", "--format", "{{.Names}}"],
-        ["sg", "docker", "-c", "docker ps --format '{{.Names}}'"],
-    ):
+def _discover_inference_containers() -> list[str]:
+    """Auto-discover running inference containers (vLLM, PlusTen, TensorFold, llama.cpp, SGLang, Ollama)."""
+    found: list[str] = []
+    cmds: list[list[str]] = [["docker", "ps", "--format", "{{.Names}}"]]
+    if _can_sg_docker():
+        cmds.append(["sg", "docker", "-c", "docker ps --format '{{.Names}}'"])
+    for cmd in cmds:
         try:
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=1.5)
+            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=1.5)
             if proc.returncode == 0:
                 for line in proc.stdout.splitlines():
                     name = line.strip()
-                    if name and any(tok in name.lower() for tok in ("vllm", "llama", "sglang", "ollama")):
-                        return name
-                return None
+                    if name and any(tok in name.lower() for tok in ("ds41", "dsv41", "m5f", "tensorfold", "vllm", "llama", "sglang", "ollama")):
+                        if name not in found:
+                            found.append(name)
+                return found
         except Exception:
             continue
-    return None
+    return found
+
+
+def _discover_inference_container() -> str | None:
+    """Return primary running inference container."""
+    ctrs = _discover_inference_containers()
+    for c in ctrs:
+        if "vision" not in c.lower():
+            return c
+    return ctrs[0] if ctrs else None
 
 
 def _fetch_vllm_recent_logs(container: str | None = None) -> list[dict]:
@@ -93,12 +186,12 @@ def _fetch_vllm_recent_logs(container: str | None = None) -> list[dict]:
     if not ctr:
         return []
     out = ""
-    for cmd in (
-        ["docker", "logs", "--tail", "260", ctr],
-        ["sg", "docker", "-c", f"docker logs --tail 260 {ctr}"],
-    ):
+    cmds: list[list[str]] = [["docker", "logs", "--tail", "260", ctr]]
+    if _can_sg_docker():
+        cmds.append(["sg", "docker", "-c", f"docker logs --tail 260 {shlex.quote(ctr)}"])
+    for cmd in cmds:
         try:
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=2.5)
+            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=2.5)
             if proc.returncode == 0 and proc.stdout:
                 out = proc.stdout
                 break
@@ -151,6 +244,21 @@ def _parse_prometheus(text: str) -> tuple[dict[str, float], dict[str, str]]:
     vllm_prompt_computed = 0.0
     vllm_prompt_cached_src = 0.0
     vllm_tool_calls = 0.0
+    ds41_req_ok = 0.0
+    ds41_req_cancelled = 0.0
+    ds41_req_error = 0.0
+    ds41_prefix_exact = 0.0
+    ds41_prefix_ckpt = 0.0
+    ds41_prefix_resume = 0.0
+    ds41_prefix_miss = 0.0
+    ds41_vis_skipped = 0.0
+    ds41_vis_cached = 0.0
+    ds41_vis_encoded = 0.0
+    m5f_slot_tokens_sum = 0.0
+    m5f_slots_total = 0.0
+    m5f_decode_engine_ms = 0.0
+    m5f_decode_steps = 0.0
+    m5f_has_metrics = False
     pos_re = re.compile(r'position="(\d+)"')
     for line in text.splitlines():
         line = line.strip()
@@ -226,6 +334,86 @@ def _parse_prometheus(text: str) -> tuple[dict[str, float], dict[str, str]]:
                 except ValueError:
                     pass
             continue
+        if line.startswith("ds41_requests_completed_total{"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    val = float(parts[1])
+                    if 'outcome="ok"' in line:
+                        ds41_req_ok += val
+                    elif 'outcome="cancelled"' in line:
+                        ds41_req_cancelled += val
+                    elif 'outcome="error"' in line:
+                        ds41_req_error += val
+                except ValueError:
+                    pass
+            continue
+        if line.startswith("ds41_prefix_requests_total{"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    val = float(parts[1])
+                    if 'outcome="exact"' in line:
+                        ds41_prefix_exact += val
+                    elif 'outcome="checkpoint"' in line:
+                        ds41_prefix_ckpt += val
+                    elif 'outcome="resume"' in line:
+                        ds41_prefix_resume += val
+                    elif 'outcome="miss"' in line:
+                        ds41_prefix_miss += val
+                except ValueError:
+                    pass
+            continue
+        if line.startswith("ds41_vision_images_total{"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    val = float(parts[1])
+                    if 'result="skipped"' in line:
+                        ds41_vis_skipped += val
+                    elif 'result="cached"' in line:
+                        ds41_vis_cached += val
+                    elif 'result="encoded"' in line:
+                        ds41_vis_encoded += val
+                except ValueError:
+                    pass
+            continue
+        if line.startswith("m5f_"):
+            m5f_has_metrics = True
+            if line.startswith("m5f_spec_verified_per_pos_total{"):
+                pm = pos_re.search(line)
+                parts = line.split()
+                if pm and len(parts) >= 2:
+                    try:
+                        metrics[f"_m5f_pos_ver_{pm.group(1)}"] = float(parts[1])
+                    except ValueError:
+                        pass
+                continue
+            if line.startswith("m5f_slot_tokens{"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    try:
+                        m5f_slot_tokens_sum += float(parts[1])
+                        m5f_slots_total += 1.0
+                    except ValueError:
+                        pass
+                continue
+            if line.startswith("m5f_decode_engine_ms_total{"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    try:
+                        m5f_decode_engine_ms += float(parts[1])
+                    except ValueError:
+                        pass
+                continue
+            if line.startswith("m5f_decode_steps_total{"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    try:
+                        m5f_decode_steps += float(parts[1])
+                    except ValueError:
+                        pass
+                continue
         parts = line.split()
         if len(parts) >= 2:
             key = parts[0].split("{", 1)[0]
@@ -233,7 +421,16 @@ def _parse_prometheus(text: str) -> tuple[dict[str, float], dict[str, str]]:
                 metrics[key] = float(parts[1])
             except ValueError:
                 pass
-    if "vllm:generation_tokens_total" in metrics or any(k.startswith("vllm:") for k in metrics):
+    if m5f_has_metrics or any(k.startswith("m5f_") for k in metrics):
+        runtime_info["engine"] = "plusten"
+        runtime_info.setdefault("weight_format", "PlusTen FITQ2 3.5bpw")
+        runtime_info.setdefault("kv_format", "FP8 KV Pool")
+        metrics["_m5f_slot_tokens_sum"] = m5f_slot_tokens_sum
+        metrics["_m5f_slots_total"] = m5f_slots_total
+        metrics["_m5f_decode_engine_ms"] = m5f_decode_engine_ms
+        metrics["_m5f_decode_steps"] = m5f_decode_steps
+        metrics["_vllm_requests_done"] = vllm_req_total
+    elif "vllm:generation_tokens_total" in metrics or any(k.startswith("vllm:") for k in metrics):
         runtime_info.setdefault("engine", "vllm")
         runtime_info.setdefault("weight_format", "vLLM")
         runtime_info.setdefault("kv_format", "KV Cache")
@@ -243,6 +440,24 @@ def _parse_prometheus(text: str) -> tuple[dict[str, float], dict[str, str]]:
         metrics["_vllm_prompt_computed"] = vllm_prompt_computed
         metrics["_vllm_prompt_cached_src"] = vllm_prompt_cached_src
         metrics["_vllm_tool_calls"] = vllm_tool_calls
+    elif any(k.startswith("tensorfold:") for k in metrics):
+        runtime_info.setdefault("engine", "tensorfold")
+        runtime_info.setdefault("weight_format", "TensorFold EXL3")
+        runtime_info.setdefault("kv_format", "FP8 MLA KV")
+    elif any(k.startswith("ds41_") for k in metrics) or (ds41_req_ok + ds41_req_cancelled + ds41_req_error) > 0:
+        runtime_info.setdefault("engine", "ds41fast")
+        runtime_info.setdefault("weight_format", "ds41-fast Lossless")
+        runtime_info.setdefault("kv_format", "VMM KV Pool")
+        metrics["_ds41_req_ok"] = ds41_req_ok
+        metrics["_ds41_req_cancelled"] = ds41_req_cancelled
+        metrics["_ds41_req_error"] = ds41_req_error
+        metrics["_ds41_prefix_exact"] = ds41_prefix_exact
+        metrics["_ds41_prefix_ckpt"] = ds41_prefix_ckpt
+        metrics["_ds41_prefix_resume"] = ds41_prefix_resume
+        metrics["_ds41_prefix_miss"] = ds41_prefix_miss
+        metrics["_ds41_vis_skipped"] = ds41_vis_skipped
+        metrics["_ds41_vis_cached"] = ds41_vis_cached
+        metrics["_ds41_vis_encoded"] = ds41_vis_encoded
     elif any(k.startswith("llamacpp:") for k in metrics):
         runtime_info.setdefault("engine", "llamacpp")
         runtime_info.setdefault("weight_format", "llama.cpp")
@@ -273,12 +488,15 @@ class TelemetryCollector:
     def _candidate_urls(self) -> list[str]:
         if self.explicit_url:
             return [self.explicit_url.rstrip("/")]
-        urls = []
+        urls: list[str] = []
         if self.active_url:
             urls.append(self.active_url.rstrip("/"))
-        for u in DEFAULT_URLS:
-            if u and u.rstrip("/") not in urls:
-                urls.append(u.rstrip("/"))
+        gw_backend = str((self._cached_gateway or {}).get("active_backend_url") or "").strip().rstrip("/")
+        if gw_backend and gw_backend not in urls:
+            urls.append(gw_backend)
+        for u in _default_probe_urls():
+            if u and u not in urls:
+                urls.append(u)
         return urls
 
     def _fetch_warpgrid(self) -> dict:
@@ -290,7 +508,7 @@ class TelemetryCollector:
             got_metrics = False
             try:
                 req = urllib.request.Request(f"{base}/metrics", headers=headers)
-                with urllib.request.urlopen(req, timeout=2.0) as r:
+                with urllib.request.urlopen(req, timeout=1.2) as r:
                     raw = r.read().decode("utf-8", errors="replace")
                 metrics, info = _parse_prometheus(raw)
                 got_metrics = bool(metrics or info)
@@ -301,10 +519,12 @@ class TelemetryCollector:
             if not got_metrics or self._cached_model in ("", "Offline") or (time.monotonic() - self._last_slow_ts) > 15:
                 try:
                     mreq = urllib.request.Request(f"{base}/v1/models", headers=headers)
-                    with urllib.request.urlopen(mreq, timeout=1.5) as mr:
+                    with urllib.request.urlopen(mreq, timeout=1.0) as mr:
                         mdata = json.loads(mr.read().decode("utf-8"))
-                        if mdata.get("data"):
-                            self._cached_model = mdata["data"][0].get("id", self._cached_model)
+                        items = mdata.get("data") or []
+                        if items:
+                            loaded_item = next((x for x in items if x.get("spark_state") == "loaded"), None)
+                            self._cached_model = (loaded_item or items[0]).get("id", self._cached_model)
                             got_models = True
                 except Exception:
                     pass
@@ -459,13 +679,12 @@ class TelemetryCollector:
     def _fetch_cluster_mem(self, local_mem: dict) -> dict:
         key = _read_key()
         hdrs = {"Authorization": f"Bearer {key}"} if key else {}
-        for base in ("http://127.0.0.1:4000",):
-            try:
-                req = urllib.request.Request(f"{base}/spark/cluster-mem", headers=hdrs)
-                with urllib.request.urlopen(req, timeout=1.2) as r:
-                    return json.loads(r.read().decode("utf-8"))
-            except Exception:
-                pass
+        try:
+            req = urllib.request.Request(f"{_gateway_url()}/spark/cluster-mem", headers=hdrs)
+            with urllib.request.urlopen(req, timeout=1.2) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except Exception:
+            pass
         node2_host = os.environ.get("SPARK_NODE2_HOST", "").strip()
         is_node2 = bool(node2_host and self.hostname == node2_host)
         return {
@@ -515,9 +734,9 @@ class TelemetryCollector:
         return rails
 
     def _fetch_slow(self):
-        # Services
-        user_units = ["deepseek-tp", "gpt-mdns", "spark-queue", "spark-gateway", "spark2-codex-tunnel"]
-        sys_units = ["open-webui", "caddy"]
+        # Services (only show generic toolkit/cluster units that exist or are active)
+        user_units = ["spark-gateway", "spark-node-mem", "warpgrid-model"]
+        sys_units = ["open-webui", "caddy", "ollama"]
         svc: dict[str, str] = {}
         try:
             out = subprocess.run(
@@ -525,7 +744,9 @@ class TelemetryCollector:
                 capture_output=True, text=True, timeout=2.0,
             ).stdout.splitlines()
             for u, st in zip(user_units, out):
-                svc[u] = st.strip()
+                st_s = st.strip()
+                if st_s == "active" or u == "spark-gateway":
+                    svc[u] = st_s
         except Exception:
             pass
         try:
@@ -534,7 +755,9 @@ class TelemetryCollector:
                 capture_output=True, text=True, timeout=2.0,
             ).stdout.splitlines()
             for u, st in zip(sys_units, out):
-                svc[u] = st.strip()
+                st_s = st.strip()
+                if st_s == "active":
+                    svc[u] = st_s
         except Exception:
             pass
         self._cached_services = svc
@@ -557,15 +780,18 @@ class TelemetryCollector:
         # Recent activity: prefer rich gateway traces (all engines, includes prompt & tool calls),
         # falling back to active container logs (vLLM, etc.) or WarpGrid journal logs.
         reqs: list[dict] = []
+        active_ctrs = _discover_inference_containers()
         active_ctr = _discover_inference_container()
-        if active_ctr:
-            svc[active_ctr] = "active"
+        for cname in active_ctrs:
+            svc[cname] = "active"
+        if active_ctrs:
             self._cached_services = svc
 
+        gw_base = _gateway_url()
         try:
             key = _read_key()
             hdrs = {"Authorization": f"Bearer {key}"} if key else {}
-            rreq = urllib.request.Request("http://127.0.0.1:4000/spark/recent", headers=hdrs)
+            rreq = urllib.request.Request(f"{gw_base}/spark/recent", headers=hdrs)
             with urllib.request.urlopen(rreq, timeout=1.5) as rr:
                 gw_reqs = json.loads(rr.read().decode("utf-8")).get("recent") or []
                 if gw_reqs and any(r.get("req_id") for r in gw_reqs):
@@ -576,7 +802,7 @@ class TelemetryCollector:
         if not reqs and active_ctr:
             reqs = _fetch_vllm_recent_logs(active_ctr)
         if not reqs:
-            for unit in ("deepseek-tp", "warpgrid-model"):
+            for unit in ("warpgrid-model", "deepseek-tp"):
                 try:
                     jout = subprocess.check_output(
                         ["journalctl", "--user", "-u", unit, "-n", "60", "--no-pager"],
@@ -604,7 +830,7 @@ class TelemetryCollector:
             try:
                 key = _read_key()
                 hdrs = {"Authorization": f"Bearer {key}"} if key else {}
-                rreq = urllib.request.Request("http://127.0.0.1:4000/spark/recent", headers=hdrs)
+                rreq = urllib.request.Request(f"{gw_base}/spark/recent", headers=hdrs)
                 with urllib.request.urlopen(rreq, timeout=1.5) as rr:
                     reqs = json.loads(rr.read().decode("utf-8")).get("recent") or []
             except Exception:
@@ -614,11 +840,13 @@ class TelemetryCollector:
         try:
             key = _read_key()
             hdrs = {"Authorization": f"Bearer {key}"} if key else {}
-            greq = urllib.request.Request("http://127.0.0.1:4000/spark/status", headers=hdrs)
+            greq = urllib.request.Request(f"{gw_base}/spark/status", headers=hdrs)
             with urllib.request.urlopen(greq, timeout=1.2) as gr:
-                self._cached_gateway = json.loads(gr.read().decode("utf-8"))
+                gdata = json.loads(gr.read().decode("utf-8"))
+                gdata["online"] = True
+                self._cached_gateway = gdata
         except Exception:
-            pass
+            self._cached_gateway = {}
         self._last_slow_ts = time.monotonic()
 
     def sample(self) -> dict:
@@ -630,7 +858,10 @@ class TelemetryCollector:
         m = wg.get("metrics") or {}
         rt = wg.get("runtime") or {}
         engine = rt.get("engine") or (
-            "vllm" if "vllm:generation_tokens_total" in m
+            "plusten" if any(k.startswith("m5f_") for k in m)
+            else "vllm" if "vllm:generation_tokens_total" in m
+            else "tensorfold" if any(k.startswith("tensorfold:") for k in m)
+            else "ds41fast" if any(k.startswith("ds41_") for k in m)
             else "llamacpp" if any(k.startswith("llamacpp:") for k in m)
             else "sglang" if any(k.startswith("sglang:") for k in m)
             else "warpgrid" if any(k.startswith("warpgrid_") for k in m)
@@ -640,14 +871,34 @@ class TelemetryCollector:
         # Compute instantaneous live tok/s across all supported engines
         live_tps = 0.0
         if wg["online"]:
-            if engine == "vllm":
+            if engine in ("vllm", "plusten"):
                 gen_now = m.get("vllm:generation_tokens_total", 0.0)
-                kv_now = m.get("vllm:kv_cache_usage_perc", 0.0)
+                kv_now = m.get("m5f_kv_pool_chunks_used", m.get("vllm:kv_cache_usage_perc", 0.0))
                 if self._prev_kv_sample is not None:
                     pts, _, pgen = self._prev_kv_sample
                     dt = max(0.05, now - pts)
                     dgen = gen_now - pgen
                     if dgen > 0 and (dgen / dt) <= 400.0:
+                        live_tps = dgen / dt
+                self._prev_kv_sample = (now, kv_now, gen_now)
+            elif engine == "tensorfold":
+                gen_now = m.get("tensorfold:generation_tokens_total", 0.0) + m.get("tensorfold:generation_tokens_running", 0.0)
+                kv_now = m.get("tensorfold:kv_cache_usage_ratio", m.get("tensorfold:kv_cache_usage_perc", 0.0))
+                if self._prev_kv_sample is not None:
+                    pts, _, pgen = self._prev_kv_sample
+                    dt = max(0.05, now - pts)
+                    dgen = gen_now - pgen
+                    if dgen > 0 and (dgen / dt) <= 500.0:
+                        live_tps = dgen / dt
+                self._prev_kv_sample = (now, kv_now, gen_now)
+            elif engine == "ds41fast":
+                gen_now = m.get("ds41_emitted_tokens_total", 0.0)
+                kv_now = m.get("ds41_kv_used_tokens", 0.0)
+                if self._prev_kv_sample is not None:
+                    pts, _, pgen = self._prev_kv_sample
+                    dt = max(0.05, now - pts)
+                    dgen = gen_now - pgen
+                    if dgen > 0 and (dgen / dt) <= 600.0:
                         live_tps = dgen / dt
                 self._prev_kv_sample = (now, kv_now, gen_now)
             elif engine == "llamacpp":
@@ -701,7 +952,84 @@ class TelemetryCollector:
         local_mem = self._fetch_mem()
         cluster_mem = self._fetch_cluster_mem(local_mem)
 
-        if engine == "vllm":
+        if engine == "plusten":
+            kv_chunks_tot = m.get("m5f_kv_pool_chunks", 0.0)
+            kv_chunks_used = m.get("m5f_kv_pool_chunks_used", 0.0)
+            kv_pct = (kv_chunks_used / kv_chunks_tot * 100.0) if kv_chunks_tot > 0 else 0.0
+            kv_cap = 2250000
+            kv_used = int(round(m.get("_m5f_slot_tokens_sum", 0.0)))
+            if kv_used <= 0 and kv_pct > 0:
+                kv_used = int(round(kv_cap * kv_pct / 100.0))
+
+            gen_total = int(m.get("vllm:generation_tokens_total", 0))
+            prompt_total = int(m.get("vllm:prompt_tokens_total", 0))
+            prompt_cached = int(m.get("vllm:prompt_tokens_cached_total", 0))
+            prefix_pct = (prompt_cached / prompt_total * 100.0) if prompt_total > 0 else 0.0
+
+            dec_ms = m.get("_m5f_decode_engine_ms", 0.0)
+            decode_avg = (gen_total / (dec_ms / 1000.0)) if (dec_ms > 50.0 and gen_total > 0) else live_tps
+            itl_ms = (1000.0 / decode_avg) if decode_avg > 0.1 else 0.0
+
+            drafts = m.get("vllm:spec_decode_num_drafts_total", 0.0)
+            draft_toks = m.get("vllm:spec_decode_num_draft_tokens_total", 0.0)
+            acc_toks = m.get("vllm:spec_decode_num_accepted_tokens_total", 0.0)
+            spec_mean_a = (1.0 + acc_toks / drafts) if drafts > 0 else 0.0
+            spec_acc_pct = (acc_toks / draft_toks * 100.0) if draft_toks > 0 else 0.0
+            spec_pos_rates: list[float] = []
+            for pos_i in range(6):
+                da = m.get(f"_mtp_pos_acc_{pos_i}", 0.0)
+                dv = m.get(f"_m5f_pos_ver_{pos_i}", 0.0)
+                if dv > 0:
+                    spec_pos_rates.append(round(min(100.0, max(0.0, da / dv * 100.0)), 1))
+
+            active_slots = int(m.get("vllm:num_requests_running", 0))
+            max_slots = int(m.get("_m5f_slots_total", 8) or 8)
+            pending = int(m.get("vllm:num_requests_waiting", 0))
+            req_total = int(m.get("_vllm_requests_done", m.get("vllm:request_success_total", 0))) + active_slots
+            preemptions = int(m.get("m5f_kv_pool_preemptions_total", 0))
+
+            rt_extra = dict(rt)
+            rt_extra["copy_rounds"] = str(int(m.get("m5f_copy_rounds_total", 0)))
+            rt_extra["prefix_ckpt_saved"] = str(int(m.get("m5f_prefix_ckpt_saved_total", 0)))
+            rt_extra["kv_chunks"] = f"{int(kv_chunks_used)}/{int(kv_chunks_tot)}"
+
+            engine_block = {
+                "online": wg["online"],
+                "endpoint": wg["endpoint"],
+                "model": wg["model"],
+                "engine": "plusten",
+                "runtime": rt_extra,
+                "uptime_s": 0.0,
+                "load_s": 0.0,
+                "decode_tps": round(decode_avg, 2),
+                "live_tps": round(live_tps, 2),
+                "prefill_tps": 0.0,
+                "itl_ms": round(itl_ms, 1),
+                "queue_wait_ms": 0.0,
+                "preemptions": preemptions,
+                "ttft_avg_ms": 0.0,
+                "ttft_p50_ms": 0.0,
+                "ttft_p95_ms": 0.0,
+                "spec_mean_a": round(spec_mean_a, 2),
+                "spec_accept_pct": round(spec_acc_pct, 1),
+                "spec_pos_rates": spec_pos_rates,
+                "prefix_hit_pct": round(prefix_pct, 1),
+                "prefix_hit_tokens": prompt_cached,
+                "prompt_tokens_total": prompt_total,
+                "gen_tokens_total": gen_total,
+                "active_slots": active_slots,
+                "max_slots": max_slots,
+                "requests_active": active_slots,
+                "pending": pending,
+                "requests_total": req_total,
+                "errors_total": int(m.get("m5f_mem_refused_total", 0)),
+                "cancelled_total": 0,
+                "kv_tokens": kv_used,
+                "kv_cap": kv_cap,
+                "kv_pct": round(kv_pct, 1),
+                "kv_compression": 0.0,
+            }
+        elif engine == "vllm":
             kv_cap = int(rt.get("kv_cache_size_tokens") or 1979838)
             kv_util = m.get("vllm:kv_cache_usage_perc", 0.0)
             kv_used = int(round(kv_cap * kv_util))
@@ -786,6 +1114,161 @@ class TelemetryCollector:
                 "kv_tokens": kv_used,
                 "kv_cap": kv_cap,
                 "kv_pct": round(kv_util * 100.0, 1),
+                "kv_compression": 0.0,
+            }
+        elif engine == "tensorfold":
+            kv_cap = 1572864
+            kv_util = m.get("tensorfold:kv_cache_usage_ratio", 0.0)
+            if kv_util <= 0.0 and m.get("tensorfold:kv_cache_usage_perc", 0.0) > 0.0:
+                kv_util = m.get("tensorfold:kv_cache_usage_perc", 0.0) / 100.0
+            kv_used = int(round(kv_cap * kv_util))
+            gen_total = int(m.get("tensorfold:generation_tokens_total", 0))
+            prompt_total = int(m.get("tensorfold:prompt_tokens_total", 0))
+            prompt_cached = int(m.get("tensorfold:prompt_tokens_cached_total", 0))
+            prefix_pct = (prompt_cached / prompt_total * 100.0) if prompt_total > 0 else 0.0
+
+            dec_s = m.get("tensorfold:request_decode_seconds_sum", m.get("tensorfold:request_decode_time_seconds_sum", 0.0))
+            decode_avg = (gen_total / dec_s) if (dec_s > 0.01 and gen_total > 0) else live_tps
+
+            prefill_s = m.get("tensorfold:request_prefill_seconds_sum", m.get("tensorfold:request_prefill_time_seconds_sum", 0.0))
+            uncached_prompt = max(0, prompt_total - prompt_cached)
+            prefill_tps = (uncached_prompt / prefill_s) if (prefill_s > 0.05 and uncached_prompt > 0) else 0.0
+
+            ttft_cnt = m.get("tensorfold:time_to_first_token_seconds_count", 0.0)
+            ttft_sum = m.get("tensorfold:time_to_first_token_seconds_sum", 0.0)
+            ttft_avg_ms = (ttft_sum / ttft_cnt * 1000.0) if ttft_cnt > 0 else 0.0
+
+            draft_toks = m.get("tensorfold:spec_decode_num_draft_tokens_total", m.get("tensorfold:mtp_drafted_total", 0.0))
+            acc_toks = m.get("tensorfold:spec_decode_num_accepted_tokens_total", m.get("tensorfold:mtp_accepted_total", 0.0))
+            rounds = m.get("tensorfold:decode_rounds_total", 0.0)
+            spec_mean_a = (gen_total / rounds) if (rounds > 0 and gen_total > 0) else 0.0
+            spec_acc_pct = (acc_toks / draft_toks * 100.0) if draft_toks > 0 else 0.0
+
+            start_ts = m.get("tensorfold:process_start_time_seconds", 0.0)
+            uptime_s = max(0.0, time.time() - start_ts) if start_ts > 1e9 else 0.0
+            active_slots = int(m.get("tensorfold:num_requests_running", m.get("tensorfold:requests_running", 0)))
+            pending = int(m.get("tensorfold:num_requests_waiting", m.get("tensorfold:requests_waiting", 0)))
+            max_slots = int(m.get("tensorfold:lanes", 4) or 4)
+            req_total = int(m.get("tensorfold:requests_started_total", 0))
+            itl_ms = (1000.0 / decode_avg) if decode_avg > 0.1 else 0.0
+
+            engine_block = {
+                "online": wg["online"],
+                "endpoint": wg["endpoint"],
+                "model": wg["model"],
+                "engine": "tensorfold",
+                "runtime": rt,
+                "uptime_s": uptime_s,
+                "load_s": 0.0,
+                "decode_tps": round(decode_avg, 2),
+                "live_tps": round(live_tps, 2),
+                "prefill_tps": round(prefill_tps, 1),
+                "itl_ms": round(itl_ms, 1),
+                "queue_wait_ms": 0.0,
+                "preemptions": int(m.get("tensorfold:preemptions_total", 0)),
+                "ttft_avg_ms": round(ttft_avg_ms, 1),
+                "ttft_p50_ms": round(ttft_avg_ms, 1),
+                "ttft_p95_ms": 0.0,
+                "spec_mean_a": round(spec_mean_a, 2),
+                "spec_accept_pct": round(spec_acc_pct, 1),
+                "spec_pos_rates": [],
+                "prefix_hit_pct": round(prefix_pct, 1),
+                "prefix_hit_tokens": prompt_cached,
+                "prompt_tokens_total": prompt_total,
+                "gen_tokens_total": gen_total,
+                "active_slots": active_slots,
+                "max_slots": max_slots,
+                "requests_active": active_slots,
+                "pending": pending,
+                "requests_total": req_total,
+                "errors_total": int(m.get("tensorfold:request_failures_total", 0)),
+                "cancelled_total": int(m.get("tensorfold:client_disconnections_total", 0)),
+                "kv_tokens": kv_used,
+                "kv_cap": kv_cap,
+                "kv_pct": round(kv_util * 100.0, 1),
+                "kv_compression": 0.0,
+            }
+        elif engine == "ds41fast":
+            kv_cap = int(m.get("ds41_kv_pool_tokens", 4194304) or 4194304)
+            kv_used = int(m.get("ds41_kv_used_tokens", 0))
+            kv_pct = (kv_used / kv_cap * 100.0) if kv_cap > 0 else 0.0
+            gen_total = int(m.get("ds41_emitted_tokens_total", 0))
+            prompt_total = int(m.get("ds41_prompt_tokens_total", 0))
+            prefix_reused = m.get("ds41_prefix_reused_tokens_total", 0.0)
+            prefix_prefilled = m.get("ds41_prefix_prefilled_tokens_total", 0.0)
+            if (prefix_reused + prefix_prefilled) > 0:
+                prefix_pct = prefix_reused / (prefix_reused + prefix_prefilled) * 100.0
+            else:
+                p_hits = m.get("_ds41_prefix_exact", 0.0) + m.get("_ds41_prefix_ckpt", 0.0) + m.get("_ds41_prefix_resume", 0.0)
+                p_miss = m.get("_ds41_prefix_miss", 0.0)
+                prefix_pct = (p_hits / (p_hits + p_miss) * 100.0) if (p_hits + p_miss) > 0 else 0.0
+
+            ttft_sum = m.get("ds41_time_to_first_token_seconds_sum", 0.0)
+            ttft_cnt = m.get("ds41_time_to_first_token_seconds_count", 0.0)
+            ttft_avg_ms = (ttft_sum / ttft_cnt * 1000.0) if ttft_cnt > 0 else 0.0
+
+            dur_sum = m.get("ds41_request_duration_seconds_sum", 0.0)
+            dec_s = max(0.0, dur_sum - ttft_sum)
+            decode_avg = (gen_total / dec_s) if (dec_s > 0.05 and gen_total > 0) else live_tps
+            prefill_tps = (prefix_prefilled / ttft_sum) if (ttft_sum > 0.05 and prefix_prefilled > 0) else 0.0
+            itl_ms = (1000.0 / decode_avg) if decode_avg > 0.1 else 0.0
+
+            spec_mean_a = m.get("ds41_avg_emitted_tokens_per_step", 0.0)
+            if spec_mean_a <= 0.0 and m.get("ds41_avg_accepted_drafts_per_step", 0.0) > 0.0:
+                spec_mean_a = 1.0 + m.get("ds41_avg_accepted_drafts_per_step", 0.0)
+            draft_toks = m.get("ds41_draft_tokens_total", 0.0)
+            acc_toks = m.get("ds41_accepted_tokens_total", 0.0)
+            spec_acc_pct = (acc_toks / draft_toks * 100.0) if draft_toks > 0 else 0.0
+
+            active_slots = int(m.get("ds41_active_slots", 0))
+            max_slots = int(m.get("ds41_slots_total", 16) or 16)
+            pending = int(m.get("ds41_queue_depth", 0))
+            req_ok = int(m.get("_ds41_req_ok", 0))
+            req_cancel = int(m.get("_ds41_req_cancelled", 0))
+            req_err = int(m.get("_ds41_req_error", 0))
+            num_faults = int(m.get("ds41_numerical_faults_total", 0))
+            req_total = req_ok + req_cancel + req_err + active_slots
+
+            rt_extra = dict(rt)
+            rt_extra["sam_accepted_total"] = str(int(m.get("ds41_sam_accepted_total", 0)))
+            rt_extra["numerical_faults_total"] = str(num_faults)
+            rt_extra["vision_encoded"] = str(int(m.get("_ds41_vis_encoded", 0)))
+            rt_extra["vision_cached"] = str(int(m.get("_ds41_vis_cached", 0)))
+
+            engine_block = {
+                "online": wg["online"],
+                "endpoint": wg["endpoint"],
+                "model": wg["model"],
+                "engine": "ds41fast",
+                "runtime": rt_extra,
+                "uptime_s": 0.0,
+                "load_s": 0.0,
+                "decode_tps": round(decode_avg, 2),
+                "live_tps": round(live_tps, 2),
+                "prefill_tps": round(prefill_tps, 1),
+                "itl_ms": round(itl_ms, 1),
+                "queue_wait_ms": 0.0,
+                "preemptions": 0,
+                "ttft_avg_ms": round(ttft_avg_ms, 1),
+                "ttft_p50_ms": round(ttft_avg_ms, 1),
+                "ttft_p95_ms": 0.0,
+                "spec_mean_a": round(spec_mean_a, 2),
+                "spec_accept_pct": round(spec_acc_pct, 1),
+                "spec_pos_rates": [],
+                "prefix_hit_pct": round(prefix_pct, 1),
+                "prefix_hit_tokens": int(prefix_reused),
+                "prompt_tokens_total": prompt_total,
+                "gen_tokens_total": gen_total,
+                "active_slots": active_slots,
+                "max_slots": max_slots,
+                "requests_active": active_slots,
+                "pending": pending,
+                "requests_total": req_total,
+                "errors_total": req_err + num_faults,
+                "cancelled_total": req_cancel,
+                "kv_tokens": kv_used,
+                "kv_cap": kv_cap,
+                "kv_pct": round(kv_pct, 1),
                 "kv_compression": 0.0,
             }
         elif engine == "llamacpp":
@@ -962,7 +1445,7 @@ class TelemetryCollector:
             try:
                 key = _read_key()
                 hdrs = {"Authorization": f"Bearer {key}"} if key else {}
-                rreq = urllib.request.Request("http://127.0.0.1:4000/spark/recent", headers=hdrs)
+                rreq = urllib.request.Request(f"{_gateway_url()}/spark/recent", headers=hdrs)
                 with urllib.request.urlopen(rreq, timeout=0.8) as rr:
                     gw_live = json.loads(rr.read().decode("utf-8")).get("recent") or []
                     if gw_live and any(r.get("req_id") for r in gw_live):
@@ -1062,177 +1545,777 @@ def fmt_k(n: int) -> str:
 
 
 # ============================================================================
-# CLI MODE (Rich live dashboard or one-shot / plain fallback)
+# CLI / SSH TUI MODE (Enhanced Rich interactive dashboard + spark-switch)
 # ============================================================================
-def build_rich_view(snap: dict):
+_SPARK_UNI = "▁▂▃▄▅▆▇█"
+_SPARK_ASC = " .:-=+*#"
+
+
+def _sparkline(values, width: int = 24, max_val: float | None = None, ascii_mode: bool = False) -> str:
+    chars = _SPARK_ASC if ascii_mode else _SPARK_UNI
+    seq = list(values)[-width:]
+    if not seq:
+        return ("." if ascii_mode else "▁") * width
+    hi = max_val if (max_val is not None and max_val > 0) else max(max(seq), 1e-6)
+    out = []
+    for v in seq:
+        frac = min(1.0, max(0.0, float(v) / hi))
+        idx = int(round(frac * (len(chars) - 1)))
+        out.append(chars[idx])
+    if len(out) < width:
+        out = [chars[0]] * (width - len(out)) + out
+    return "".join(out)
+
+
+def _bar(pct: float, width: int = 16, ascii_mode: bool = False, warn: float = 75.0, crit: float = 90.0) -> str:
+    pct_c = min(100.0, max(0.0, float(pct)))
+    filled = int(round(pct_c / 100.0 * width))
+    empty = max(0, width - filled)
+    fill_ch = "#" if ascii_mode else "█"
+    empty_ch = "-" if ascii_mode else "░"
+    col = "red" if pct_c >= crit else ("yellow" if pct_c >= warn else "bright_green")
+    return f"[{col}]{fill_ch * filled}[/][dim]{empty_ch * empty}[/]"
+
+
+def _fmt_ctx_short(n) -> str:
+    if not n:
+        return "-"
+    n = int(n)
+    return f"{n / 1_000_000:.2f}M" if n >= 1_000_000 else f"{n // 1000}K"
+
+
+def _gw_api_call(method: str, path: str, body: dict | None = None, timeout: float = 5.0) -> tuple[int, dict]:
+    key = _read_key()
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(_gateway_url() + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, {"error": {"message": raw[:200]}}
+    except Exception as exc:
+        return 0, {"error": {"message": str(exc)}}
+
+
+class TuiState:
+    """Holds rolling sparkline history, interactive selection, Request Inspector & spark-switch state."""
+
+    def __init__(self, compact: bool = False, ascii_mode: bool = False):
+        self.compact_override: bool | None = True if compact else None
+        self.ascii_mode: bool = ascii_mode
+        self.paused: bool = False
+        self.mode: str = "main"  # "main" | "inspect" | "switch"
+        self.req_idx: int = 0
+        self.switch_idx: int = 0
+        self.inspect_scroll: int = 0
+        self.inspect_trace: dict | None = None
+        self.inspect_err: str = ""
+        self.switch_models: list[dict] = []
+        self.switch_meta: dict = {}
+        self.switch_busy: bool = False
+        self.switch_target: str = ""
+        self.switch_started_ts: float = 0.0
+        self.banner_msg: str = ""
+        self.banner_kind: str = "info"  # info | ok | warn | err
+        self.banner_until: float = 0.0
+        self.tps_hist: deque[float] = deque(maxlen=90)
+        self.s1_util_hist: deque[float] = deque(maxlen=90)
+        self.s2_util_hist: deque[float] = deque(maxlen=90)
+        self.power_hist: deque[float] = deque(maxlen=90)
+        self.rdma_hist: deque[float] = deque(maxlen=90)
+        self._lock = threading.Lock()
+
+    def set_banner(self, msg: str, kind: str = "info", ttl: float = 12.0) -> None:
+        with self._lock:
+            self.banner_msg = msg
+            self.banner_kind = kind
+            self.banner_until = time.monotonic() + ttl
+
+    def active_banner(self) -> tuple[str, str]:
+        with self._lock:
+            if self.switch_busy:
+                el = max(0, int(time.monotonic() - self.switch_started_ts))
+                return (f"Switching cluster to {self.switch_target}... ({el}s elapsed — non-interruptive)", "warn")
+            if self.banner_msg and time.monotonic() < self.banner_until:
+                return (self.banner_msg, self.banner_kind)
+            return ("", "info")
+
+    def record(self, snap: dict) -> None:
+        wg = snap.get("warpgrid") or {}
+        eff_tps = float(wg.get("live_tps") or 0.0)
+        if eff_tps <= 0.1 and wg.get("active_slots", 0) > 0:
+            eff_tps = float(wg.get("decode_tps") or 0.0)
+        self.tps_hist.append(eff_tps)
+        cg = snap.get("cluster_gpu") or {}
+        s1g = cg.get("s1") or snap.get("gpu") or {}
+        s2g = cg.get("s2") or {}
+        self.s1_util_hist.append(float(s1g.get("util_pct") or 0.0))
+        self.s2_util_hist.append(float(s2g.get("util_pct") or 0.0))
+        self.power_hist.append(float(cg.get("total_power_w") or s1g.get("power_w") or 0.0))
+        rdma_tot = sum(float(r.get("rx_mbs", 0.0)) + float(r.get("tx_mbs", 0.0)) for r in (snap.get("rdma") or []))
+        self.rdma_hist.append(rdma_tot)
+
+    def refresh_switch_catalog(self) -> None:
+        code, st = _gw_api_call("GET", "/spark/status", timeout=3.0)
+        if code == 200:
+            models = list(st.get("models") or [])
+            with self._lock:
+                self.switch_models = models
+                self.switch_meta = st
+                if self.switch_idx >= len(models):
+                    self.switch_idx = max(0, len(models) - 1)
+        else:
+            msg = (st.get("error") or {}).get("message") or f"HTTP {code}"
+            self.set_banner(f"Gateway {_gateway_url()}/spark/status unavailable: {msg}", "err", ttl=8.0)
+
+    def open_inspector(self, recent: list[dict]) -> None:
+        if not recent:
+            self.set_banner("No recent requests to inspect yet.", "warn", ttl=4.0)
+            return
+        idx = min(max(0, self.req_idx), len(recent) - 1)
+        rec = dict(recent[idx])
+        rid = rec.get("req_id")
+        self.inspect_err = ""
+        if rid:
+            code, data = _gw_api_call("GET", f"/spark/trace/{rid}", timeout=2.5)
+            if code == 200 and isinstance(data.get("trace"), dict):
+                rec = data["trace"]
+            elif code != 200:
+                self.inspect_err = f"Trace fetch HTTP {code}; showing summary row."
+        self.inspect_trace = rec
+        self.inspect_scroll = 0
+        self.mode = "inspect"
+
+    def trigger_switch(self, model_id: str) -> None:
+        with self._lock:
+            if self.switch_busy:
+                return
+            self.switch_busy = True
+            self.switch_target = model_id
+            self.switch_started_ts = time.monotonic()
+
+        def _worker():
+            t0 = time.monotonic()
+            code, res = _gw_api_call("POST", "/spark/switch", {"model": model_id, "wait": True}, timeout=1860.0)
+            dt = time.monotonic() - t0
+            with self._lock:
+                self.switch_busy = False
+                self.switch_target = ""
+            if code == 200:
+                self.set_banner(f"READY: {res.get('active_model') or model_id} loaded in {dt:.1f}s", "ok", ttl=18.0)
+            else:
+                msg = (res.get("error") or {}).get("message") or str(res)
+                self.set_banner(f"Switch failed (HTTP {code}, {dt:.1f}s): {msg}", "err", ttl=20.0)
+            self.refresh_switch_catalog()
+
+        threading.Thread(target=_worker, name="tui-spark-switch", daemon=True).start()
+
+    def trigger_unload(self) -> None:
+        with self._lock:
+            if self.switch_busy:
+                return
+            self.switch_busy = True
+            self.switch_target = "UNLOAD"
+            self.switch_started_ts = time.monotonic()
+
+        def _worker():
+            code, res = _gw_api_call("POST", "/spark/unload", {"force": False}, timeout=180.0)
+            with self._lock:
+                self.switch_busy = False
+                self.switch_target = ""
+            if code == 200:
+                self.set_banner("UNLOADED: cluster GPUs are idle.", "ok", ttl=14.0)
+            else:
+                msg = (res.get("error") or {}).get("message") or str(res)
+                self.set_banner(f"Unload failed (HTTP {code}): {msg}", "err", ttl=16.0)
+            self.refresh_switch_catalog()
+
+        threading.Thread(target=_worker, name="tui-spark-unload", daemon=True).start()
+
+
+def _build_inspector_view(state: TuiState, width: int):
     from rich.console import Group
+    from rich.markup import escape
     from rich.panel import Panel
     from rich.table import Table
     from rich.text import Text
+
+    rec = state.inspect_trace or {}
+    fin = str(rec.get("finish") or "stop")
+    fin_col = "bright_cyan" if fin == "streaming" else ("magenta" if "tool" in fin else ("bright_green" if fin in ("stop", "done", "active") else "yellow"))
+    hdr = Text.from_markup(
+        f"[bold magenta]🔍 REQUEST INSPECTOR[/]   "
+        f"[bold white]{escape(str(rec.get('model') or 'unknown'))}[/]   "
+        f"[dim]{escape(str(rec.get('req_id') or 'log-only'))} · {escape(str(rec.get('endpoint') or ''))} · {escape(str(rec.get('time') or ''))}[/]   "
+        f"[bold {fin_col}][{escape(fin.upper())}][/]"
+    )
+
+    meta = Table(expand=True, box=None, padding=(0, 1))
+    meta.add_column("Tokens & Cache")
+    meta.add_column("Latency & Speed")
+    meta.add_column("Conversation & Params")
+
+    pr = int(rec.get("prompt") or 0)
+    ca = int(rec.get("cached") or 0)
+    hit = float(rec.get("hit_pct") or (ca / pr * 100.0 if pr > 0 else 0.0))
+    gen = int(rec.get("gen") or 0)
+    ttft_ms = float(rec.get("ttft_ms") or 0.0)
+    ttft_s = f"{ttft_ms / 1000:.2f}s" if ttft_ms >= 1000 else f"{ttft_ms:.0f}ms"
+    params = rec.get("params") or {}
+    pstr = escape(" · ".join(f"{k}={v}" for k, v in params.items())) if params else "engine defaults"
+    roles = rec.get("roles") or {}
+    rstr = escape(" · ".join(f"{k}:{v}" for k, v in roles.items())) if roles else f"slot {rec.get('slot', 0)}"
+
+    meta.add_row(
+        f"Prompt: [bold]{pr:,}[/] ([green]{ca:,} cached · {hit:.0f}%[/])\n"
+        f"Output: [bold bright_green]{gen:,}[/] tok ({rec.get('reasoning_chars', 0):,}r / {rec.get('output_chars', 0):,}c)",
+        f"Decode: [bold bright_green]{float(rec.get('tps') or 0):.2f} tok/s[/] · TTFT [cyan]{ttft_s}[/]\n"
+        f"Prefill: {float(rec.get('prefill_tps') or 0):.0f} t/s · E2E {float(rec.get('total_s') or 0):.2f}s",
+        f"Turns: {rec.get('turns', 0)} ({rstr}) · Tools: {rec.get('tools', 0)} avail / {len(rec.get('tool_calls') or [])} called\n"
+        f"Params: [dim]{pstr}[/]",
+    )
+
+    lines: list[str] = []
+    if state.inspect_err:
+        lines.append(f"[yellow]! {escape(state.inspect_err)}[/]")
+    prompt_txt = rec.get("prompt_full") or rec.get("prompt_preview") or rec.get("prompt_topic") or "(not captured)"
+    lines.append("[bold cyan]── PROMPT ──[/]")
+    for ln in str(prompt_txt).splitlines()[:60]:
+        lines.append(escape(ln[: max(60, width - 8)]))
+
+    tcalls = rec.get("tool_calls") or []
+    if tcalls:
+        lines.append("")
+        lines.append(f"[bold magenta]── TOOL CALLS ({len(tcalls)}) ──[/]")
+        for tc in tcalls[:12]:
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+            name = escape(str(fn.get("name") or tc.get("name") or "?"))
+            args = escape(str(fn.get("arguments") or tc.get("arguments") or "")[: max(60, width - 20)])
+            lines.append(f"[bold]{name}[/]({args})")
+
+    r_txt = rec.get("reasoning_text") or rec.get("reasoning_full") or rec.get("reasoning_preview") or ""
+    if r_txt:
+        lines.append("")
+        lines.append("[bold yellow]── REASONING ──[/]")
+        for ln in str(r_txt).splitlines()[:60]:
+            lines.append(f"[dim]{escape(ln[: max(60, width - 8)])}[/]")
+
+    o_txt = rec.get("output_text") or rec.get("output_full") or rec.get("output_preview") or rec.get("live_snippet") or "(empty)"
+    lines.append("")
+    lines.append("[bold bright_green]── OUTPUT ──[/]")
+    for ln in str(o_txt).splitlines()[:80]:
+        lines.append(escape(ln[: max(60, width - 8)]))
+
+    max_scroll = max(0, len(lines) - 18)
+    state.inspect_scroll = min(max(0, state.inspect_scroll), max_scroll)
+    window = lines[state.inspect_scroll : state.inspect_scroll + 20]
+    body_txt = Text.from_markup("\n".join(window))
+    footer = Text.from_markup(
+        f"[bold cyan][↑/↓][/] Scroll ({state.inspect_scroll + 1}-{min(len(lines), state.inspect_scroll + len(window))}/{len(lines)})   "
+        f"[bold cyan][r][/] Refresh trace   [bold cyan][Esc/b/Enter][/] Back   [bold cyan][q][/] Quit"
+    )
+    return Group(
+        Panel(hdr, border_style="magenta"),
+        Panel(meta, title="[bold]Metrics & Parameters[/]", border_style="cyan"),
+        Panel(body_txt, title="[bold]Trace Payload[/]", border_style="blue"),
+        Panel(footer, border_style="dim"),
+    )
+
+
+def _build_switch_view(state: TuiState):
+    from rich.console import Group
+    from rich.markup import escape
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.text import Text
+
+    st = state.switch_meta or {}
+    leases = int(st.get("active_leases") or 0)
+    waiting = int(st.get("waiting_requests") or 0)
+    lease_col = "yellow" if leases > 0 else "bright_green"
+    hdr = Text.from_markup(
+        f"[bold yellow]⇄ SPARK-SWITCH MODEL MANAGER[/]   "
+        f"State: [bold]{escape(str(st.get('state', '?')))}[/]   "
+        f"Active: [bold bright_green]{escape(str(st.get('active_model') or 'none'))}[/]   "
+        f"Leases: [bold {lease_col}]{leases}[/]   Waiting: {waiting}"
+    )
+
+    tbl = Table(expand=True, show_header=True, header_style="bold yellow")
+    tbl.add_column("", width=2)
+    tbl.add_column("State", width=10, no_wrap=True)
+    tbl.add_column("Model ID", no_wrap=True)
+    tbl.add_column("Port", justify="right", width=6, no_wrap=True)
+    tbl.add_column("Ctx", justify="right", width=7, no_wrap=True)
+    tbl.add_column("Nodes", justify="center", width=6)
+    tbl.add_column("Status", width=8)
+    tbl.add_column("Aliases")
+
+    models = state.switch_models or []
+    for i, m in enumerate(models):
+        cur = i == state.switch_idx
+        ptr = "[bold yellow]▸[/]" if cur else " "
+        ms = m.get("spark_state") or "unloaded"
+        ms_s = (
+            f"[bold bright_green]{ms}[/]" if ms == "loaded"
+            else f"[bold cyan]{ms}[/]" if ms in ("loading", "draining")
+            else f"[dim]{ms}[/]"
+        )
+        mid = escape(str(m.get("id", "")))
+        mid_s = f"[bold reverse white] {mid} [/]" if cur else (f"[bold white]{mid}[/]" if ms == "loaded" else mid)
+        ver_s = "[green]live[/]" if m.get("verified_live") else "[dim]staged[/]"
+        port_s = str(m.get("port") or 8000)
+        aliases = escape(", ".join((m.get("aliases") or [])[:4]))
+        tbl.add_row(ptr, ms_s, mid_s, port_s, _fmt_ctx_short(m.get("context_length")), f"{len(m.get('nodes') or [])}x", ver_s, f"[dim]{aliases}[/]")
+
+    items = [Panel(hdr, border_style="yellow")]
+    bmsg, bkind = state.active_banner()
+    if bmsg:
+        bcol = {"ok": "bright_green", "warn": "yellow", "err": "red"}.get(bkind, "cyan")
+        items.append(Panel(Text.from_markup(f"[bold {bcol}]{escape(bmsg)}[/]"), border_style=bcol))
+    if leases > 0:
+        items.append(Panel(Text.from_markup(f"[yellow]⚠ {leases} active request lease(s) in flight — switching will wait cleanly for active requests to finish.[/]"), border_style="yellow"))
+    if not models:
+        items.append(Panel(Text.from_markup("[dim]No enabled models found. Edit gateway/models.json and set \"enabled\": true, then run 'spark-switch reload'.[/]"), border_style="dim"))
+    items.append(Panel(tbl, title=f"[bold]Approved Cluster Models ({escape(_gateway_url())})[/]", border_style="cyan"))
+    footer = Text.from_markup(
+        "[bold yellow][↑/↓][/] Select model   [bold yellow][Enter][/] Switch (non-interruptive)   "
+        "[bold yellow][u][/] Unload GPU   [bold yellow][r][/] Refresh   [bold yellow][Esc/m/b][/] Back   [bold yellow][q][/] Quit"
+    )
+    items.append(Panel(footer, border_style="dim"))
+    return Group(*items)
+
+
+def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140):
+    from rich.console import Group
+    from rich.markup import escape
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.text import Text
+
+    if state is not None:
+        if state.mode == "inspect":
+            return _build_inspector_view(state, width)
+        if state.mode == "switch":
+            return _build_switch_view(state)
+
+    ascii_mode = bool(state.ascii_mode) if state else False
+    compact = (
+        state.compact_override
+        if (state is not None and state.compact_override is not None)
+        else (width < 114)
+    )
 
     wg = snap["warpgrid"]
     gpu = snap["gpu"]
     mem = snap["memory"]
     rdma = snap["rdma"]
+    gw = snap.get("gateway") or {}
 
     status_badge = "[bold bright_green]● ONLINE[/]" if wg["online"] else "[bold red]● OFFLINE[/]"
     rt = wg.get("runtime") or {}
-    rt_str = f"{rt.get('weight_format', '')} · {rt.get('kv_format', '')} · {rt.get('gpu_name', '')}".strip(" ·")
+    rt_str = escape(f"{rt.get('weight_format', '')} · {rt.get('kv_format', '')}".strip(" ·"))
+    paused_badge = "  [bold black on yellow] PAUSED [/]" if (state and state.paused) else ""
+    leases = int(gw.get("active_leases") or 0)
+    gw_badge = f"  [dim]GW:{escape(str(gw.get('state', '?')))} L:{leases}[/]" if gw.get("online") else ""
 
     header = Text.from_markup(
-        f"[bold bright_green]⚡ DGX SPARK CLUSTER TELEMETRY[/]   "
-        f"[cyan]{snap['host']}[/]   {status_badge}   "
-        f"[bold white]{wg['model']}[/] [dim]({rt_str})[/]   "
-        f"[dim]Up {fmt_uptime(wg['uptime_s'])} · {snap['timestamp']}[/]"
+        f"[bold bright_green]⚡ DGX SPARK TELEMETRY[/]   "
+        f"[cyan]{escape(str(snap['host']))}[/]   {status_badge}   "
+        f"[bold white]{escape(str(wg['model']))}[/] [dim]({rt_str})[/]{gw_badge}   "
+        f"[dim]Up {fmt_uptime(wg['uptime_s'])} · {snap['timestamp']}[/]{paused_badge}"
     )
 
-    # KPI table
-    kpi = Table(expand=True, box=None, padding=(0, 1))
-    kpi.add_column("Inference", style="bold")
-    kpi.add_column("Speculation & Cache")
-    kpi.add_column("GPU (Local)")
-    kpi.add_column("Memory & Disk")
+    items = [Panel(header, border_style="bright_green" if wg["online"] else "red")]
 
-    tps_txt = f"[bold bright_green]{wg['decode_tps']:.2f} tok/s[/]"
+    if state is not None:
+        bmsg, bkind = state.active_banner()
+        if bmsg:
+            bcol = {"ok": "bright_green", "warn": "yellow", "err": "red"}.get(bkind, "cyan")
+            items.append(Panel(Text.from_markup(f"[bold {bcol}]{escape(bmsg)}[/]"), border_style=bcol))
+
+    # Live IN-FLIGHT banner when a request is actively streaming
+    live_req = next((r for r in (snap.get("recent") or []) if r.get("finish") == "streaming" or r.get("live_phase") not in (None, "", "done")), None)
+    if live_req or wg.get("active_slots", 0) > 0:
+        if live_req:
+            phase = escape(str(live_req.get("live_phase") or "streaming").upper())
+            tool_s = f" · tool=[bold magenta]{escape(str(live_req['live_tool']))}[/]" if live_req.get("live_tool") else ""
+            snip = escape(str(live_req.get("live_snippet") or live_req.get("prompt_topic") or "")[: max(30, width - 58)])
+            live_line = (
+                f"[bold bright_cyan]▶ IN-FLIGHT [{phase}][/]{tool_s}  "
+                f"[white]{escape(str(live_req.get('model', wg['model'])))}[/]  "
+                f"in={int(live_req.get('prompt', 0)):,} ({int(live_req.get('cached', 0)):,} cached) · "
+                f"out=[bold bright_green]{int(live_req.get('gen', 0)):,}[/] · "
+                f"[bold]{wg['live_tps']:.1f} t/s[/] · {float(live_req.get('total_s') or 0):.1f}s\n"
+                f"[dim]{snip}[/]"
+            )
+        else:
+            live_line = (
+                f"[bold bright_cyan]▶ ACTIVE GENERATION[/]  "
+                f"{wg['active_slots']}/{wg['max_slots']} slots · [bold bright_green]{wg['live_tps']:.1f} tok/s[/]"
+            )
+        items.append(Panel(Text.from_markup(live_line), border_style="bright_cyan"))
+
+    # Column 1: Inference + Throughput sparkline + KV bar
+    tps_txt = f"[bold bright_green]{wg['decode_tps']:.2f} t/s[/]"
     if wg["live_tps"] > 0.5:
-        tps_txt += f"  [cyan](live {wg['live_tps']:.1f})[/]"
-    pf_txt = f" · Prefill {wg['prefill_tps']:.0f} t/s" if wg.get("prefill_tps", 0) > 1 else ""
+        tps_txt += f" [bold cyan](live {wg['live_tps']:.1f})[/]"
+    pf_txt = f" · Pre {wg['prefill_tps']:.0f}/s" if wg.get("prefill_tps", 0) > 1 else ""
+    tps_spark = ""
+    if state and len(state.tps_hist) >= 2:
+        pk = max(state.tps_hist)
+        sp = _sparkline(state.tps_hist, width=18 if compact else 22, max_val=max(pk, 10.0), ascii_mode=ascii_mode)
+        tps_spark = f"\nTrend:    [bright_green]{sp}[/] [dim]pk {pk:.1f}[/]"
+    kv_bar = _bar(wg["kv_pct"], width=12 if compact else 15, ascii_mode=ascii_mode, warn=75.0, crit=90.0)
     col1 = (
-        f"Decode:   {tps_txt} (ITL {wg.get('itl_ms', 0):.0f}ms{pf_txt})\n"
-        f"TTFT:     P50 [cyan]{wg['ttft_p50_ms']:.0f}ms[/] · Avg {wg['ttft_avg_ms']:.0f}ms · Q-wait {wg.get('queue_wait_ms', 0):.1f}ms\n"
-        f"Slots:    [magenta]{wg['active_slots']}/{wg['max_slots']}[/] active · {wg['pending']} queued · {wg['requests_total']} reqs ({wg.get('preemptions', 0)} pre)\n"
-        f"KV Cache: {fmt_k(wg['kv_tokens'])}/{fmt_k(wg['kv_cap'])} ({wg['kv_pct']:.1f}%)"
+        f"Decode:   {tps_txt} [dim](ITL {wg.get('itl_ms', 0):.0f}ms{pf_txt})[/]"
+        f"{tps_spark}\n"
+        f"TTFT:     P50 [cyan]{wg['ttft_p50_ms']:.0f}ms[/] · Avg {wg['ttft_avg_ms']:.0f}ms · Q {wg.get('queue_wait_ms', 0):.1f}ms\n"
+        f"Slots:    [magenta]{wg['active_slots']}/{wg['max_slots']}[/] active · {wg['pending']} q · {wg['requests_total']} reqs ({wg.get('preemptions', 0)} pre)\n"
+        f"KV Pool:  {kv_bar} {wg['kv_pct']:.1f}% ({fmt_k(wg['kv_tokens'])}/{fmt_k(wg['kv_cap'])})"
     )
+
+    # Column 2: Speculation & Prefix Cache
     pos_rates = wg.get("spec_pos_rates") or []
     pos_str = " ".join(f"P{i+1}:{v:.0f}%" for i, v in enumerate(pos_rates)) if pos_rates else ""
-    spec_lbl = "MTP" if wg.get("engine") == "vllm" else "DSpark"
-    col2 = (
-        f"{spec_lbl}:   [bold cyan]{wg['spec_mean_a']:.2f} tok/step[/] ({wg['spec_accept_pct']:.1f}% accept)\n"
-        + (f"Drafts:   [dim]{pos_str}[/]\n" if pos_str else "")
-        + f"Prefix:   [bold green]{wg['prefix_hit_pct']:.1f}%[/] hit ({fmt_k(wg['prefix_hit_tokens'])}/{fmt_k(wg['prompt_tokens_total'])})\n"
-        f"Output:   {fmt_k(wg['gen_tokens_total'])} generated tokens"
+    spec_lbl = (
+        "MTP+Copy" if wg.get("engine") == "plusten"
+        else "MTP" if wg.get("engine") == "vllm"
+        else "DS41" if wg.get("engine") == "ds41fast"
+        else "Eagle" if wg.get("engine") == "sglang"
+        else "DSpark"
     )
+    pref_bar = _bar(wg["prefix_hit_pct"], width=12 if compact else 15, ascii_mode=ascii_mode, warn=101.0, crit=101.0)
+    extra_spec = ""
+    if wg.get("engine") == "plusten" and rt.get("copy_rounds"):
+        extra_spec = f" · copy={rt['copy_rounds']} ckpt={rt.get('prefix_ckpt_saved', '0')}"
+    elif wg.get("engine") == "ds41fast" and rt.get("sam_accepted_total"):
+        extra_spec = f" · SAM={rt['sam_accepted_total']} faults={rt.get('numerical_faults_total', '0')}"
+    col2 = (
+        f"{spec_lbl}: [bold cyan]{wg['spec_mean_a']:.2f} tok/step[/] ({wg['spec_accept_pct']:.1f}% accept){extra_spec}\n"
+        + (f"Drafts:   [cyan]{pos_str}[/]\n" if pos_str else "")
+        + f"Prefix:   {pref_bar} [bold green]{wg['prefix_hit_pct']:.1f}%[/] ({fmt_k(wg['prefix_hit_tokens'])}/{fmt_k(wg['prompt_tokens_total'])})\n"
+        f"Output:   [bold]{fmt_k(wg['gen_tokens_total'])}[/] gen · {fmt_k(wg['prompt_tokens_total'])} prompt"
+    )
+
+    # Column 3: Dual-Spark GPU & Power
     cg = snap.get("cluster_gpu") or {}
     s1g, s2g = cg.get("s1") or {}, cg.get("s2") or {}
     if gpu.get("available"):
-        t_col = "green" if gpu["temp_c"] < 70 else ("yellow" if gpu["temp_c"] < 82 else "red")
-        s2_clk = f" · {s2g['clock_mhz']:.0f}MHz" if s2g.get("clock_mhz") else ""
-        s2_line = (
-            f"Spark 2:  {s2g['util_pct']:.0f}% · {s2g['temp_c']:.0f}°C · {s2g['power_w']:.1f}W{s2_clk}\n"
-            if "util_pct" in s2g else ""
-        )
+        s1_u = float(s1g.get("util_pct", gpu.get("util_pct", 0.0)))
+        s1_t = float(s1g.get("temp_c", gpu.get("temp_c", 0.0)))
+        s1_w = float(s1g.get("power_w", gpu.get("power_w", 0.0)))
+        s1_c = float(s1g.get("clock_mhz", gpu.get("clock_mhz", 0.0)))
+        t1_col = "green" if s1_t < 70 else ("yellow" if s1_t < 82 else "red")
+        th1 = " [bold red]THROTTLED[/]" if cg.get("s1_throttled") else ""
+        s2_line = ""
+        if "util_pct" in s2g:
+            t2 = float(s2g.get("temp_c", 0.0))
+            t2_col = "green" if t2 < 70 else ("yellow" if t2 < 82 else "red")
+            s2_clk = f" · {s2g['clock_mhz']:.0f}MHz" if s2g.get("clock_mhz") else ""
+            th2 = " [bold red]THROTTLED[/]" if cg.get("s2_throttled") else ""
+            s2_line = f"Node 2:   [bold]{s2g['util_pct']:3.0f}%[/] · [{t2_col}]{t2:.0f}°C[/] · {s2g['power_w']:.1f}W{s2_clk}{th2}\n"
+        gpu_spark = ""
+        if state and len(state.s1_util_hist) >= 2:
+            sp1 = _sparkline(state.s1_util_hist, width=16 if compact else 20, max_val=100.0, ascii_mode=ascii_mode)
+            gpu_spark = f"\nUtil:     [cyan]{sp1}[/] [dim]N1 0-100%[/]"
         col3 = (
-            f"Spark 1:  [bold]{gpu['util_pct']:.0f}%[/] · [{t_col}]{gpu['temp_c']:.0f}°C[/] · {gpu['power_w']:.1f}W · {gpu['clock_mhz']:.0f}MHz\n"
+            f"Node 1:   [bold]{s1_u:3.0f}%[/] · [{t1_col}]{s1_t:.0f}°C[/] · {s1_w:.1f}W · {s1_c:.0f}MHz{th1}\n"
             f"{s2_line}"
-            f"Cluster:  [bold yellow]{cg.get('total_power_w', gpu['power_w']):.1f} W[/] · [cyan]{cg.get('tok_per_watt', 0):.2f} tok/W[/]"
+            f"Cluster:  [bold yellow]{cg.get('total_power_w', s1_w):.1f} W[/] · [cyan]{cg.get('tok_per_watt', 0):.2f} tok/W[/]"
+            f"{gpu_spark}"
         )
     else:
         col3 = "GPU telemetry unavailable"
 
+    # Column 4: Cluster Memory & Disk with visual bars
     dk = snap.get("disk") or {}
     cm = snap.get("cluster_memory") or {}
     comb = cm.get("combined") or mem
     s1m, s2m = cm.get("s1"), cm.get("s2")
+    bw = 10 if compact else 12
     if s1m and s2m:
-        ram_line = (
-            f"Cluster:  [bold]{comb.get('used_gib', 0):.1f}/{comb.get('total_gib', 0):.1f} GiB[/] "
-            f"([green]{comb.get('avail_gib', 0):.1f}G free[/])\n"
-            f"Nodes:    S1 {s1m['used_gib']:.1f}G ({s1m['avail_gib']:.1f}G free) · S2 {s2m['used_gib']:.1f}G ({s2m['avail_gib']:.1f}G free)\n"
+        b1 = _bar(s1m.get("used_pct", 0.0), width=bw, ascii_mode=ascii_mode, warn=88.0, crit=95.0)
+        b2 = _bar(s2m.get("used_pct", 0.0), width=bw, ascii_mode=ascii_mode, warn=88.0, crit=95.0)
+        ram_block = (
+            f"N1 RAM:   {b1} {s1m['used_gib']:.1f}G ([green]{s1m['avail_gib']:.1f}G free[/])\n"
+            f"N2 RAM:   {b2} {s2m['used_gib']:.1f}G ([green]{s2m['avail_gib']:.1f}G free[/])\n"
+            f"Total:    [bold]{comb.get('used_gib', 0):.1f}/{comb.get('total_gib', 0):.1f} GiB[/] · Swap {comb.get('swap_used_gib', 0):.1f}G\n"
         )
     else:
-        ram_line = (
-            f"RAM:      [bold]{mem.get('used_gib', 0):.1f}/{mem.get('total_gib', 0):.1f} GiB[/] "
-            f"([green]{mem.get('avail_gib', 0):.1f}G free[/])\n"
+        bm = _bar(mem.get("used_pct", 0.0), width=bw, ascii_mode=ascii_mode, warn=88.0, crit=95.0)
+        ram_block = (
+            f"RAM:      {bm} {mem.get('used_gib', 0):.1f}/{mem.get('total_gib', 0):.1f} GiB ([green]{mem.get('avail_gib', 0):.1f}G free[/])\n"
+            f"Swap:     {comb.get('swap_used_gib', 0):.1f}/{comb.get('swap_total_gib', 0):.1f} GiB ({comb.get('swap_pct', 0):.0f}%)\n"
         )
     col4 = (
-        f"{ram_line}"
-        f"Swap:     {comb.get('swap_used_gib', 0):.1f}/{comb.get('swap_total_gib', 0):.1f} GiB ({comb.get('swap_pct', 0):.0f}%)\n"
-        f"NVMe:     {dk.get('free_tb', 0):.2f} TB free ({dk.get('used_pct', 0):.0f}% used)\n"
-        f"Queue:    [dim]{snap['queue_status'] or 'idle/local'}[/]"
+        f"{ram_block}"
+        f"NVMe:     [bold]{dk.get('free_tb', 0):.2f} TB[/] free ({dk.get('used_pct', 0):.0f}% used)"
     )
-    kpi.add_row(col1, col2, col3, col4)
+
+    if compact:
+        kpi_top = Table(expand=True, box=None, padding=(0, 1))
+        kpi_top.add_column("Inference & KV", ratio=1)
+        kpi_top.add_column("Speculation & Cache", ratio=1)
+        kpi_top.add_row(col1, col2)
+
+        kpi_bot = Table(expand=True, box=None, padding=(0, 1))
+        kpi_bot.add_column("GPU & Power", ratio=1)
+        kpi_bot.add_column("Unified RAM & NVMe", ratio=1)
+        kpi_bot.add_row(col3, col4)
+
+        items.append(Panel(Group(kpi_top, Text(""), kpi_bot), title="[bold]Cluster Overview (Compact)[/]", border_style="cyan"))
+    else:
+        kpi = Table(expand=True, box=None, padding=(0, 1))
+        kpi.add_column("Inference & KV", ratio=1)
+        kpi.add_column("Speculation & Cache", ratio=1)
+        kpi.add_column("GPU & Power", ratio=1)
+        kpi.add_column("Unified RAM & NVMe", ratio=1)
+        kpi.add_row(col1, col2, col3, col4)
+        items.append(Panel(kpi, title="[bold]Cluster Overview[/]", border_style="cyan"))
 
     # RDMA + Services row
-    net = Table(expand=True, show_header=True, header_style="bold cyan")
+    net = Table(expand=True, show_header=True, header_style="bold cyan", box=None)
     net.add_column("RDMA Rail")
-    net.add_column("State")
-    net.add_column("Link Rate")
-    net.add_column("RX MB/s", justify="right")
-    net.add_column("TX MB/s", justify="right")
-    net.add_column("Errors", justify="right")
+    net.add_column("State", width=7)
+    net.add_column("Link", width=11)
+    net.add_column("RX MB/s", justify="right", width=9)
+    net.add_column("TX MB/s", justify="right", width=9)
+    net.add_column("Err", justify="right", width=5)
     for r in rdma:
         st_s = "[green]ACTIVE[/]" if r["active"] else "[red]DOWN[/]"
         err_s = "[green]0[/]" if r["errors"] == 0 else f"[red]{r['errors']}[/]"
         net.add_row(r["dev"], st_s, r["rate"], f"{r['rx_mbs']:.1f}", f"{r['tx_mbs']:.1f}", err_s)
 
+    rdma_trend = ""
+    if state and len(state.rdma_hist) >= 2 and rdma:
+        rpk = max(state.rdma_hist)
+        rsp = _sparkline(state.rdma_hist, width=22 if compact else 32, max_val=max(rpk, 50.0), ascii_mode=ascii_mode)
+        rdma_trend = f"  [cyan]Fabric:[/] [bright_cyan]{rsp}[/] [dim]now {state.rdma_hist[-1]:.1f} · pk {rpk:.1f} MB/s[/]"
+
     svc_pills = []
     for name, st in snap["services"].items():
         if st == "active":
-            svc_pills.append(f"[green]● {name}[/]")
+            svc_pills.append(f"[green]● {escape(str(name))}[/]")
         elif st in ("inactive", "failed"):
-            svc_pills.append(f"[dim]○ {name}[/]")
-    svc_line = Text.from_markup("  ".join(svc_pills) or "[dim]No tracked local units[/]")
+            svc_pills.append(f"[dim]○ {escape(str(name))}[/]")
+    svc_line = Text.from_markup(("  ".join(svc_pills) or "[dim]No tracked local units[/]") + rdma_trend)
+    panel_body = Group(net, svc_line) if rdma else svc_line
+    items.append(Panel(panel_body, title="[bold]RDMA Fabric & Services[/]", border_style="blue"))
 
-    items = [
-        Panel(header, border_style="bright_green"),
-        Panel(kpi, title="[bold]Cluster Overview[/]", border_style="cyan"),
-        Panel(Group(net, Text(""), svc_line), title="[bold]Dual-Rail RDMA & Services[/]", border_style="blue"),
-    ]
-
-    if snap["recent"]:
+    # Recent Requests table with interactive selection cursor
+    recent = snap.get("recent") or []
+    if recent:
+        if state is not None and state.req_idx >= len(recent[:8]):
+            state.req_idx = max(0, len(recent[:8]) - 1)
         rtab = Table(expand=True, show_header=True, header_style="bold magenta")
-        rtab.add_column("Time")
-        rtab.add_column("Slot", justify="right")
+        if state is not None:
+            rtab.add_column("", width=2)
+        rtab.add_column("Time", width=8)
+        if not compact:
+            rtab.add_column("Model", max_width=24, no_wrap=True)
         rtab.add_column("Prompt (Cached)", justify="right")
-        rtab.add_column("Gen", justify="right")
-        rtab.add_column("TTFT", justify="right")
-        rtab.add_column("tok/s", justify="right")
-        rtab.add_column("mean_a", justify="right")
-        rtab.add_column("Finish")
-        for r in snap["recent"][:8]:
-            tps_s = f"[bold bright_green]{r['tps']:.2f}[/]" if r["tps"] >= 25 else f"{r['tps']:.2f}"
-            prompt_s = r.get("prompt_label") or f"{r['prompt']:,} ({r['cached']:,})"
-            ttft_s = r.get("ttft_label") or (f"{r['ttft_ms']/1000:.2f}s" if r["ttft_ms"] >= 1000 else f"{r['ttft_ms']:.0f}ms")
-            rtab.add_row(
-                r["time"],
-                str(r["slot"]),
-                prompt_s,
-                f"{r['gen']:,}",
-                ttft_s,
-                tps_s,
-                f"{r['mean_a']:.2f}",
-                r["finish"],
+        rtab.add_column("Gen", justify="right", width=6)
+        rtab.add_column("TTFT", justify="right", width=7)
+        rtab.add_column("tok/s", justify="right", width=7)
+        rtab.add_column("Finish", width=10)
+        if not compact:
+            rtab.add_column("Preview", ratio=1, no_wrap=True)
+        for i, r in enumerate(recent[:8]):
+            sel = state is not None and i == state.req_idx
+            tps_s = f"[bold bright_green]{r['tps']:.1f}[/]" if r["tps"] >= 25 else f"{r['tps']:.1f}"
+            prompt_s = escape(str(r.get("prompt_label") or f"{r['prompt']:,} ({r['cached']:,})"))
+            ttft_s = escape(str(r.get("ttft_label") or (f"{r['ttft_ms']/1000:.2f}s" if r["ttft_ms"] >= 1000 else f"{r['ttft_ms']:.0f}ms")))
+            fin = str(r.get("finish") or "")
+            fin_e = escape(fin)
+            fin_s = (
+                f"[bold bright_cyan]{fin_e}[/]" if fin == "streaming"
+                else f"[magenta]{fin_e}[/]" if "tool" in fin
+                else f"[yellow]{fin_e}[/]" if fin in ("error", "cancelled", "length")
+                else f"[green]{fin_e}[/]"
             )
-        items.append(Panel(rtab, title="[bold]Recent Inference Requests[/]", border_style="magenta"))
+            row = []
+            if state is not None:
+                row.append("[bold magenta]▸[/]" if sel else " ")
+            row.append(f"[bold]{escape(str(r['time']))}[/]" if sel else escape(str(r["time"])))
+            if not compact:
+                mdl = escape(str(r.get("model") or wg["model"])[:24])
+                row.append(f"[bold white]{mdl}[/]" if sel else f"[dim]{mdl}[/]")
+            row.extend([prompt_s, f"{r['gen']:,}", ttft_s, tps_s, fin_s])
+            if not compact:
+                snip = escape(str(r.get("prompt_topic") or r.get("prompt_preview") or "").replace("\n", " ")[:48])
+                row.append(f"[white]{snip}[/]" if sel else f"[dim]{snip}[/]")
+            rtab.add_row(*row)
+        items.append(Panel(rtab, title="[bold]Recent Inference Requests (↑/↓ + Enter to Inspect)[/]", border_style="magenta"))
+
+    if state is not None:
+        cmode = "Full" if compact else "Compact"
+        footer = Text.from_markup(
+            f"[bold cyan][↑/↓][/] Select  [bold cyan][Enter][/] Inspect  "
+            f"[bold yellow][m][/] Switch Model  [bold cyan][c][/] {cmode}  "
+            f"[bold cyan][p][/] {'Resume' if state.paused else 'Pause'}  "
+            f"[bold cyan][r][/] Refresh  [bold cyan][q][/] Quit"
+        )
+        items.append(Panel(footer, border_style="dim"))
 
     return Group(*items)
 
 
-def run_cli(collector: TelemetryCollector, once: bool, interval: float):
+def _read_key_nonblock(fd: int, timeout: float) -> str | None:
+    """Read a single keypress or ANSI arrow/escape sequence without blocking."""
+    r, _, _ = select.select([fd], [], [], max(0.0, timeout))
+    if not r:
+        return None
+    b = os.read(fd, 1)
+    if not b:
+        return None
+    if b == b"\x1b":
+        r2, _, _ = select.select([fd], [], [], 0.03)
+        if not r2:
+            return "ESC"
+        b2 = os.read(fd, 1)
+        if b2 == b"[":
+            r3, _, _ = select.select([fd], [], [], 0.03)
+            if r3:
+                b3 = os.read(fd, 1)
+                if b3 == b"A":
+                    return "UP"
+                if b3 == b"B":
+                    return "DOWN"
+        return "ESC"
+    if b in (b"\r", b"\n"):
+        return "ENTER"
+    if b == b"\x03":
+        return "CTRL_C"
+    return b.decode("utf-8", errors="ignore")
+
+
+def run_cli(collector: TelemetryCollector, once: bool, interval: float, compact: bool = False, ascii_mode: bool = False):
     try:
         from rich.console import Console
         from rich.live import Live
     except ImportError:
+        print(
+            "NOTE: python3-rich is not installed; printing JSON snapshot instead.\n"
+            "Install Rich for the interactive SSH TUI: sudo apt-get install -y python3-rich",
+            file=sys.stderr,
+        )
         snap = collector.sample()
         print(json.dumps(snap, indent=2))
         return
 
     console = Console()
     if once:
-        # Warm RDMA delta briefly
         collector.sample()
         time.sleep(0.5)
         snap = collector.sample()
-        console.print(build_rich_view(snap))
+        st = TuiState(compact=compact, ascii_mode=ascii_mode)
+        st.record(snap)
+        console.print(build_rich_view(snap, state=None, width=console.size.width))
         return
 
-    with Live(build_rich_view(collector.sample()), console=console, refresh_per_second=2, screen=True) as live:
+    state = TuiState(compact=compact, ascii_mode=ascii_mode)
+    snap = collector.sample()
+    state.record(snap)
+
+    interactive = sys.stdin.isatty()
+    old_tty = None
+    fd = sys.stdin.fileno() if interactive else -1
+    if interactive:
         try:
+            import termios
+            import tty
+            old_tty = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+        except Exception:
+            interactive = False
+            old_tty = None
+
+    last_sample = time.monotonic()
+    try:
+        with Live(build_rich_view(snap, state=state, width=console.size.width), console=console, refresh_per_second=6, screen=True) as live:
             while True:
-                time.sleep(interval)
-                live.update(build_rich_view(collector.sample()))
-        except KeyboardInterrupt:
-            pass
+                now = time.monotonic()
+                wait_s = min(0.15, max(0.02, interval - (now - last_sample)))
+                key = _read_key_nonblock(fd, wait_s) if interactive else None
+                if not interactive:
+                    time.sleep(wait_s)
+
+                need_render = False
+                force_sample = False
+
+                if key in ("q", "Q", "CTRL_C"):
+                    break
+                elif key is not None:
+                    need_render = True
+                    if state.mode == "main":
+                        if key in ("UP", "k"):
+                            state.req_idx = max(0, state.req_idx - 1)
+                        elif key in ("DOWN", "j"):
+                            lim = max(0, min(8, len(snap.get("recent") or [])) - 1)
+                            state.req_idx = min(lim, state.req_idx + 1)
+                        elif key in ("ENTER", "i"):
+                            state.open_inspector(snap.get("recent") or [])
+                        elif key in ("m", "M"):
+                            state.refresh_switch_catalog()
+                            state.mode = "switch"
+                        elif key in ("c", "C"):
+                            cur_c = state.compact_override if state.compact_override is not None else (console.size.width < 114)
+                            state.compact_override = not cur_c
+                        elif key in ("p", "P"):
+                            state.paused = not state.paused
+                        elif key in ("r", "R"):
+                            force_sample = True
+                    elif state.mode == "inspect":
+                        if key in ("UP", "k"):
+                            state.inspect_scroll = max(0, state.inspect_scroll - 2)
+                        elif key in ("DOWN", "j"):
+                            state.inspect_scroll += 2
+                        elif key in ("r", "R"):
+                            state.open_inspector(snap.get("recent") or [])
+                        elif key in ("ESC", "b", "B", "ENTER"):
+                            state.mode = "main"
+                    elif state.mode == "switch":
+                        if key in ("UP", "k"):
+                            state.switch_idx = max(0, state.switch_idx - 1)
+                        elif key in ("DOWN", "j"):
+                            state.switch_idx = min(max(0, len(state.switch_models) - 1), state.switch_idx + 1)
+                        elif key == "ENTER" and state.switch_models:
+                            chosen = state.switch_models[state.switch_idx]["id"]
+                            state.trigger_switch(chosen)
+                        elif key in ("u", "U"):
+                            state.trigger_unload()
+                        elif key in ("r", "R"):
+                            state.refresh_switch_catalog()
+                        elif key in ("ESC", "m", "M", "b", "B"):
+                            state.mode = "main"
+
+                now = time.monotonic()
+                if force_sample or (not state.paused and (now - last_sample) >= interval):
+                    snap = collector.sample()
+                    state.record(snap)
+                    if state.mode == "switch":
+                        state.refresh_switch_catalog()
+                    last_sample = now
+                    need_render = True
+
+                if need_render:
+                    live.update(build_rich_view(snap, state=state, width=console.size.width))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if old_tty is not None:
+            try:
+                import termios
+                termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
+            except Exception:
+                pass
 
 
 # ============================================================================
@@ -1713,7 +2796,7 @@ def run_gui(collector: TelemetryCollector, interval: float):
                 path = "/spark/unload"
                 body = {"force": False}
             req = urllib.request.Request(
-                "http://127.0.0.1:4000" + path,
+                _gateway_url() + path,
                 data=json.dumps(body).encode("utf-8"),
                 headers=hdrs,
                 method="POST",
@@ -2663,7 +3746,7 @@ def run_gui(collector: TelemetryCollector, interval: float):
             try:
                 key = _read_key()
                 hdrs = {"Authorization": f"Bearer {key}"} if key else {}
-                req = urllib.request.Request(f"http://127.0.0.1:4000/spark/trace/{rid}", headers=hdrs)
+                req = urllib.request.Request(f"{_gateway_url()}/spark/trace/{rid}", headers=hdrs)
                 with urllib.request.urlopen(req, timeout=1.5) as r:
                     full = json.loads(r.read().decode("utf-8")).get("trace")
                     if isinstance(full, dict):
@@ -3128,7 +4211,7 @@ def run_gui(collector: TelemetryCollector, interval: float):
                 rid = r.get("req_id")
                 if rid and not r.get("prompt_full"):
                     try:
-                        req = urllib.request.Request(f"http://127.0.0.1:4000/spark/trace/{rid}", headers=hdrs)
+                        req = urllib.request.Request(f"{_gateway_url()}/spark/trace/{rid}", headers=hdrs)
                         with urllib.request.urlopen(req, timeout=0.5) as resp:
                             full = json.loads(resp.read().decode("utf-8")).get("trace")
                             if isinstance(full, dict):
@@ -3287,7 +4370,9 @@ def run_gui(collector: TelemetryCollector, interval: float):
 
             eng_spec_title = {
                 "vllm": "MTP SPECULATION",
+                "plusten": "PLUSTEN MTP + COPY DRAFT",
                 "warpgrid": "DSPARK SPECULATION",
+                "ds41fast": "DS41 SPECULATION (SAM+DRAFT)",
                 "sglang": "EAGLE / SPECULATION",
             }.get(wg.get("engine", ""), "SPECULATION")
             self.card_spec.lbl_title.setText(eng_spec_title)
@@ -3525,13 +4610,20 @@ def run_gui(collector: TelemetryCollector, interval: float):
 
 
 def main():
-    p = argparse.ArgumentParser(description="DGX Spark Cluster Telemetry (CLI + PyQt5 GUI)")
+    global _GATEWAY_URL_OVERRIDE
+    p = argparse.ArgumentParser(description="DGX Spark Cluster Telemetry (Interactive SSH TUI + PyQt5 GUI)")
     p.add_argument("--gui", action="store_true", help="Launch desktop GUI with live graphs")
     p.add_argument("--once", action="store_true", help="Print a single snapshot in terminal and exit")
     p.add_argument("--json", action="store_true", help="Output a single JSON telemetry snapshot and exit")
     p.add_argument("--interval", type=float, default=1.0, help="Refresh interval in seconds (default: 1.0)")
-    p.add_argument("--url", type=str, default=None, help="Explicit WarpGrid/bridge URL (auto-detects 8000 then 4000)")
+    p.add_argument("--url", type=str, default=None, help="Explicit inference backend/metrics URL (auto-discovers local ports if omitted)")
+    p.add_argument("--gateway-url", type=str, default=None, help="Explicit spark-gateway URL (overrides SPARK_GATEWAY_URL / cluster.env)")
+    p.add_argument("--compact", action="store_true", help="Force compact 2-column TUI layout for split SSH panes")
+    p.add_argument("--ascii", action="store_true", help="Use ASCII bars/sparklines instead of Unicode blocks")
     args = p.parse_args()
+
+    if args.gateway_url:
+        _GATEWAY_URL_OVERRIDE = args.gateway_url.rstrip("/")
 
     collector = TelemetryCollector(explicit_url=args.url)
     if args.json:
@@ -3541,7 +4633,7 @@ def main():
     elif args.gui:
         run_gui(collector, max(0.5, args.interval))
     else:
-        run_cli(collector, once=args.once, interval=max(0.5, args.interval))
+        run_cli(collector, once=args.once, interval=max(0.5, args.interval), compact=args.compact, ascii_mode=args.ascii)
 
 
 if __name__ == "__main__":

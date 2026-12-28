@@ -1,6 +1,6 @@
 [Unit]
-Description=DGX Spark Multi-Model Switcher & On-Demand OpenAI Gateway (127.0.0.1:4000)
-After=default.target
+Description=DGX Spark Multi-Model Switcher & On-Demand OpenAI Gateway
+After=network-online.target
 
 [Service]
 EnvironmentFile=-%h/.config/dgx-spark-toolkit/cluster.env

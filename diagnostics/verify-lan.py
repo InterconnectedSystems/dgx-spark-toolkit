@@ -12,6 +12,7 @@ import getpass
 import http.cookiejar
 import json
 import os
+import re
 import secrets
 import ssl
 import subprocess
@@ -22,9 +23,48 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+
+def _load_cluster_env() -> None:
+    env_path = os.path.expanduser(os.environ.get("SPARK_CLUSTER_ENV", "~/.config/dgx-spark-toolkit/cluster.env"))
+    try:
+        raw_lines = Path(env_path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    parsed: dict[str, str] = {}
+    for line in raw_lines:
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        if s.startswith("export "):
+            s = s[7:].strip()
+        k, v = s.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if not k or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+            continue
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+            q = v[0]
+            v = v[1:-1]
+            if q == "'":
+                parsed[k] = v
+                continue
+        v = re.sub(
+            r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+            lambda m: os.environ.get(m.group(1) or m.group(2), parsed.get(m.group(1) or m.group(2), m.group(0))),
+            v,
+        )
+        parsed[k] = v
+    for k, v in parsed.items():
+        if k not in os.environ:
+            os.environ[k] = v
+
+
+_load_cluster_env()
+
 BASE_URL = os.environ.get("SPARK_WEBUI_URL", "https://chat.local").rstrip("/")
 EXPECTED_LAN_IP = os.environ.get("SPARK_LAN_IP", "")
 EXPECTED_DAC_IP = os.environ.get("SPARK_NODE1_DAC_IP", "10.77.0.1")
+GATEWAY_PORT = str(os.environ.get("GATEWAY_PORT", "4000")).strip() or "4000"
+BACKEND_PORT = str(os.environ.get("VLLM_PORT", "8000")).strip() or "8000"
 DEFAULT_CA = Path(os.environ.get("SPARK_CA_CERT", "/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt"))
 LOG_LINES: list[str] = []
 
@@ -86,11 +126,12 @@ def check_listeners():
     out = subprocess.check_output(["ss", "-H", "-ltn"], text=True)
     lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
     listeners = {}
+    check_ports = ("80", "443", "3000", GATEWAY_PORT, BACKEND_PORT, "29500", "29501")
     for ln in lines:
         parts = ln.split()
         if len(parts) >= 4:
             addr = parts[3]
-            for port in ("80", "443", "3000", "4000", "8000", "29500", "29501"):
+            for port in check_ports:
                 if addr.endswith(":" + port):
                     listeners.setdefault(port, []).append(addr)
 
@@ -100,10 +141,10 @@ def check_listeners():
         raise AssertionError(f"Expected only {EXPECTED_LAN_IP}:443, got {listeners.get('443')}")
     if listeners.get("3000") != ["127.0.0.1:3000"]:
         raise AssertionError(f"Expected only 127.0.0.1:3000, got {listeners.get('3000')}")
-    if listeners.get("4000") and listeners.get("4000") != ["127.0.0.1:4000"]:
-        raise AssertionError(f"Expected only 127.0.0.1:4000, got {listeners.get('4000')}")
-    if listeners.get("8000") and listeners.get("8000") != ["127.0.0.1:8000"]:
-        raise AssertionError(f"Expected only 127.0.0.1:8000, got {listeners.get('8000')}")
+    if listeners.get(GATEWAY_PORT) and listeners.get(GATEWAY_PORT) != [f"127.0.0.1:{GATEWAY_PORT}"]:
+        raise AssertionError(f"Expected only 127.0.0.1:{GATEWAY_PORT}, got {listeners.get(GATEWAY_PORT)}")
+    if listeners.get(BACKEND_PORT) and listeners.get(BACKEND_PORT) != [f"127.0.0.1:{BACKEND_PORT}"]:
+        raise AssertionError(f"Expected only 127.0.0.1:{BACKEND_PORT}, got {listeners.get(BACKEND_PORT)}")
     if listeners.get("29500") and listeners.get("29500") != [f"{EXPECTED_DAC_IP}:29500"]:
         raise AssertionError(f"Expected only {EXPECTED_DAC_IP}:29500, got {listeners.get('29500')}")
     if listeners.get("29501") and listeners.get("29501") not in ([f"{EXPECTED_DAC_IP}:29501"], ["*:29501"]):

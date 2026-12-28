@@ -14,26 +14,81 @@ Implements the SWITCHING.md gateway contract:
   operator control endpoints (/spark/switch, /spark/unload, /spark/config, /spark/reload)
 """
 from collections import deque
+import copy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
 import os
 import re
+import shlex
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
 
-GUIDE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+def _load_cluster_env() -> None:
+    env_path = os.path.expanduser(os.environ.get("SPARK_CLUSTER_ENV", "~/.config/dgx-spark-toolkit/cluster.env"))
+    try:
+        with open(env_path, "r", encoding="utf-8") as fh:
+            raw_lines = fh.readlines()
+    except OSError:
+        return
+    parsed: dict[str, str] = {}
+    for line in raw_lines:
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        if s.startswith("export "):
+            s = s[7:].strip()
+        k, v = s.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if not k or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+            continue
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+            q = v[0]
+            v = v[1:-1]
+            if q == "'":
+                parsed[k] = v
+                continue
+        v = re.sub(
+            r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+            lambda m: os.environ.get(m.group(1) or m.group(2), parsed.get(m.group(1) or m.group(2), m.group(0))),
+            v,
+        )
+        parsed[k] = v
+    for k, v in parsed.items():
+        if k not in os.environ:
+            os.environ[k] = v
+
+
+_load_cluster_env()
+
+GUIDE_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _LOCAL_REG = os.path.join(GUIDE_DIR, "gateway", "models.json")
 _EXAMPLE_REG = os.path.join(GUIDE_DIR, "gateway", "models.example.json")
 DEFAULT_REGISTRY = _LOCAL_REG if os.path.exists(_LOCAL_REG) else _EXAMPLE_REG
 DEFAULT_STATE_FILE = os.path.expanduser("~/.local/state/spark-gateway/state.json")
-DEFAULT_KEY_PATH = os.path.expanduser("~/.config/spark-local/inference.key")
-PEER_MEM_URL = os.environ.get("PEER_MEM_URL", "http://10.77.0.2:4001/mem")
+DEFAULT_KEY_PATH = os.path.expanduser(os.environ.get("SPARK_KEY_PATH", "~/.config/spark-local/inference.key"))
+PEER_MEM_URL = os.environ.get("PEER_MEM_URL", "http://10.77.0.2:4001/mem").strip()
+_PEER_MEM_BACKOFF_UNTIL = 0.0
+_PEER_MEM_BACKOFF_S = 30.0
+
+
+def _can_sg_docker() -> bool:
+    """Return True only if the current user belongs to the 'docker' group (avoids password hang)."""
+    try:
+        import grp
+        import pwd
+        user = pwd.getpwuid(os.getuid()).pw_name
+        g = grp.getgrnam("docker")
+        return (g.gr_gid in os.getgroups()) or (user in g.gr_mem)
+    except Exception:
+        return False
 
 REQ_RE = re.compile(
     r"^(?P<ts>\w+\s+\d+\s+\d+:\d+:\d+).*?\[warpgrid\]\s+req\s+"
@@ -125,16 +180,22 @@ def _read_local_mem() -> dict:
 
 
 def _collect_cluster_mem() -> dict:
+    global _PEER_MEM_BACKOFF_UNTIL
     s1 = _read_local_mem()
     s2 = None
     s2_gpu = {}
-    try:
-        with urllib.request.urlopen(PEER_MEM_URL, timeout=0.8) as r:
-            d = json.loads(r.read().decode("utf-8"))
-            s2 = d.get("memory")
-            s2_gpu = d.get("gpu") or {}
-    except Exception:
-        s2 = None
+    peer_url = os.environ.get("PEER_MEM_URL", PEER_MEM_URL).strip()
+    skip_peer = (not peer_url) or (peer_url.lower() in ("none", "off", "disabled", "false", "0"))
+    now = time.monotonic()
+    if not skip_peer and now >= _PEER_MEM_BACKOFF_UNTIL:
+        try:
+            with urllib.request.urlopen(peer_url, timeout=0.6) as r:
+                d = json.loads(r.read().decode("utf-8"))
+                s2 = d.get("memory")
+                s2_gpu = d.get("gpu") or {}
+        except Exception:
+            s2 = None
+            _PEER_MEM_BACKOFF_UNTIL = now + _PEER_MEM_BACKOFF_S
 
     nodes = [s1] + ([s2] if s2 else [])
     tot = round(sum(n["total_gib"] for n in nodes), 2)
@@ -160,20 +221,29 @@ def _collect_cluster_mem() -> dict:
 
 
 class SystemBackendController:
-    """Executes approved named backend start/stop commands on Spark 1/Spark 2."""
+    """Executes approved named backend start/stop commands on Node 1 / Node 2."""
 
     def __init__(self, guide_dir: str, key_path: str, backend_host: str = "127.0.0.1"):
         self.guide_dir = guide_dir
         self.key_path = key_path
         self.backend_host = backend_host
 
-    def backend_url(self, model: dict) -> str:
-        return f"http://{self.backend_host}:{int(model.get('port', 8000))}"
+    def _model_host(self, model: dict) -> str:
+        return str(model.get("host") or self.backend_host).strip() or self.backend_host
 
-    def probe_loaded_models(self, port: int = 8000) -> list[str]:
-        key = read_api_key(self.key_path)
-        headers = {"Authorization": f"Bearer {key}"} if key else {}
-        req = urllib.request.Request(f"http://{self.backend_host}:{port}/v1/models", headers=headers, method="GET")
+    def backend_url(self, model: dict) -> str:
+        return f"http://{self._model_host(model)}:{int(model.get('port', 8000))}"
+
+    def _probe_headers(self, no_auth: bool = False, api_key_env: str = "") -> dict:
+        if no_auth:
+            return {}
+        key = os.environ.get(api_key_env, "").strip() if api_key_env else read_api_key(self.key_path)
+        return {"Authorization": f"Bearer {key}"} if key else {}
+
+    def probe_loaded_models(self, port: int = 8000, host: str | None = None, no_auth: bool = False, api_key_env: str = "") -> list[str]:
+        h = host or self.backend_host
+        headers = self._probe_headers(no_auth=no_auth, api_key_env=api_key_env)
+        req = urllib.request.Request(f"http://{h}:{port}/v1/models", headers=headers, method="GET")
         try:
             with urllib.request.urlopen(req, timeout=3.0) as resp:
                 if resp.status != 200:
@@ -183,15 +253,22 @@ class SystemBackendController:
         except Exception:
             return []
 
-    def is_port_free(self, port: int) -> bool:
+    def is_port_free(self, port: int, host: str | None = None) -> bool:
+        h = host or self.backend_host
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.settimeout(0.3)
-            return s.connect_ex((self.backend_host, port)) != 0
+            return s.connect_ex((h, port)) != 0
 
-    def _run_cmd(self, cmd: list[str], timeout: float = 180.0) -> tuple[int, str]:
+    def _run_cmd(self, cmd: list[str] | str, timeout: float = 180.0, env_extra: dict | None = None) -> tuple[int, str]:
+        argv = shlex.split(cmd) if isinstance(cmd, str) else list(cmd)
+        env = os.environ.copy()
+        if env_extra:
+            env.update({k: str(v) for k, v in env_extra.items()})
         proc = subprocess.run(
-            cmd,
+            argv,
             cwd=self.guide_dir,
+            env=env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -202,8 +279,16 @@ class SystemBackendController:
 
     def stop(self, model: dict) -> None:
         rt = model.get("runtime")
+        host = self._model_host(model)
         port = int(model.get("port", 8000))
-        if rt == "warpgrid-deepseek":
+        if rt == "external":
+            # Never stop an externally managed inference server
+            return
+        if rt == "command":
+            stop_cmd = model.get("stop_cmd")
+            if stop_cmd:
+                self._run_cmd(stop_cmd, timeout=120.0)
+        elif rt == "warpgrid-deepseek":
             self._run_cmd(["bash", os.path.join(self.guide_dir, "cluster", "warpgrid-model.sh"), "stop"], timeout=150.0)
         elif rt == "vllm-glm53":
             self._run_cmd(["bash", os.path.join(self.guide_dir, "cluster", "dual-vllm.sh"), "stop"], timeout=90.0)
@@ -212,38 +297,80 @@ class SystemBackendController:
 
         deadline = time.monotonic() + 30.0
         while time.monotonic() < deadline:
-            if self.is_port_free(port):
+            if self.is_port_free(port, host=host):
                 return
             time.sleep(0.5)
         raise RuntimeError(f"Port {port} remained busy after stopping {model['id']}")
 
     def _docker_container_status(self, name: str) -> tuple[str, str]:
         """Return (status, tail_log) for a local Docker container (empty if unknown)."""
-        cmd = f"docker inspect -f '{{{{.State.Status}}}}:{{{{.State.ExitCode}}}}' {name} 2>/dev/null || true"
-        rc, out = self._run_cmd(["sg", "docker", "-c", cmd], timeout=10.0)
+        inspect_argv = ["docker", "inspect", "-f", "{{.State.Status}}:{{.State.ExitCode}}", name]
+        rc, out = self._run_cmd(inspect_argv, timeout=10.0)
+        use_sg = False
+        if rc != 0 and _can_sg_docker():
+            cmd = f"docker inspect -f '{{{{.State.Status}}}}:{{{{.State.ExitCode}}}}' {shlex.quote(name)} 2>/dev/null || true"
+            rc, out = self._run_cmd(["sg", "docker", "-c", cmd], timeout=10.0)
+            use_sg = True
         st = out.strip().splitlines()[-1] if out.strip() else ""
         if st.startswith("exited:") or st.startswith("dead:"):
-            _, log_out = self._run_cmd(["sg", "docker", "-c", f"docker logs --tail 25 {name} 2>&1 || true"], timeout=10.0)
+            if use_sg:
+                _, log_out = self._run_cmd(["sg", "docker", "-c", f"docker logs --tail 25 {shlex.quote(name)} 2>&1 || true"], timeout=10.0)
+            else:
+                _, log_out = self._run_cmd(["docker", "logs", "--tail", "25", name], timeout=10.0)
             return st, log_out
         return st, ""
 
     def start_and_wait(self, model: dict) -> None:
         rt = model.get("runtime")
+        host = self._model_host(model)
         port = int(model.get("port", 8000))
+        no_auth = bool(model.get("no_auth", False))
+        api_key_env = str(model.get("api_key_env") or "")
         expected_id = model["backend_model_id"]
         timeout_s = float(model.get("startup_timeout_s", 360))
 
-        if rt == "warpgrid-deepseek":
+        # Pre-flight model_dir validation for locally launched runtimes
+        mdir = model.get("model_dir")
+        if mdir and rt != "external":
+            expanded = os.path.expanduser(str(mdir))
+            if not os.path.isdir(expanded):
+                raise RuntimeError(
+                    f"Model directory not found: {expanded} "
+                    f"(edit gateway/models.json to point to your downloaded weights)"
+                )
+
+        if rt == "external":
+            loaded = self.probe_loaded_models(port=port, host=host, no_auth=no_auth, api_key_env=api_key_env)
+            if loaded and (expected_id in loaded or model["id"] in loaded or expected_id == "*"):
+                return
+            if loaded:
+                # Server is alive on that port; allow matching if user left placeholder or server exposes single model
+                if len(loaded) == 1 and expected_id in ("", "auto"):
+                    return
+                raise RuntimeError(
+                    f"External server at http://{host}:{port} is running models {loaded}, "
+                    f"not '{expected_id}'. Update backend_model_id in gateway/models.json."
+                )
+            raise RuntimeError(
+                f"External server for {model['id']} is not reachable at http://{host}:{port}/v1/models"
+            )
+
+        if rt == "command":
+            start_cmd = model.get("start_cmd")
+            if not start_cmd:
+                raise RuntimeError(f"Model {model['id']} uses runtime='command' but has no start_cmd in models.json")
+            rc, out = self._run_cmd(start_cmd, timeout=min(180.0, timeout_s), env_extra={"MODEL_PORT": port})
+        elif rt == "warpgrid-deepseek":
             rc, out = self._run_cmd(["bash", os.path.join(self.guide_dir, "cluster", "warpgrid-model.sh"), "start", model["id"]], timeout=60.0)
         elif rt == "vllm-glm53":
-            rc, out = self._run_cmd(["bash", os.path.join(self.guide_dir, "cluster", "dual-vllm.sh"), "start"], timeout=120.0)
+            rc, out = self._run_cmd(["bash", os.path.join(self.guide_dir, "cluster", "dual-vllm.sh"), "start"], timeout=120.0, env_extra={"VLLM_PORT": port})
         elif rt in ("warpgrid-tp1", "warpgrid-tp2"):
             rc, out = self._run_cmd(
                 ["bash", os.path.join(self.guide_dir, "cluster", "warpgrid-model.sh"), "start", model["id"]],
                 timeout=60.0,
             )
         else:
-            raise RuntimeError(f"Unsupported runtime: {rt}")
+            raise RuntimeError(f"Unsupported runtime: {rt} (use external, command, vllm-glm53, warpgrid-tp1, warpgrid-tp2, or warpgrid-deepseek)")
 
         if rc != 0:
             tail = out.splitlines()[-1] if out else f"exit {rc}"
@@ -251,18 +378,19 @@ class SystemBackendController:
 
         deadline = time.monotonic() + timeout_s
         checks = 0
+        ctr_name = str(model.get("container_name") or ("vllm-glm53-fp4" if rt == "vllm-glm53" else ""))
         while time.monotonic() < deadline:
-            loaded = self.probe_loaded_models(port=port)
+            loaded = self.probe_loaded_models(port=port, host=host, no_auth=no_auth, api_key_env=api_key_env)
             if expected_id in loaded or (loaded and model["id"] in loaded):
                 return
             checks += 1
-            if rt == "vllm-glm53" and checks % 3 == 0:
-                st, log_tail = self._docker_container_status("vllm-glm53-fp4")
+            if ctr_name and checks % 3 == 0:
+                st, log_tail = self._docker_container_status(ctr_name)
                 if st.startswith("exited:") or st.startswith("dead:"):
                     last_lines = " | ".join(ln.strip() for ln in log_tail.splitlines()[-5:] if ln.strip())
-                    raise RuntimeError(f"vllm-glm53-fp4 {st}: {last_lines or 'check ~/.local/state/spark-gateway/last-vllm-s1.log'}")
+                    raise RuntimeError(f"{ctr_name} {st}: {last_lines or 'check container logs'}")
             time.sleep(2.0)
-        raise RuntimeError(f"Timed out after {int(timeout_s)}s waiting for {model['id']} on 127.0.0.1:{port} (logs saved in ~/.local/state/spark-gateway/last-vllm-s1.log)")
+        raise RuntimeError(f"Timed out after {int(timeout_s)}s waiting for {model['id']} on {host}:{port}")
 
 
 class ModelLifecycleManager:
@@ -320,8 +448,16 @@ class ModelLifecycleManager:
             models_by_id[mid] = m
             for alias in [mid, m.get("backend_model_id", "")] + list(m.get("aliases", [])):
                 if alias:
+                    al_low = alias.lower()
+                    prev = alias_map.get(al_low)
+                    if prev and prev != mid and m.get("enabled") and models_by_id.get(prev, {}).get("enabled"):
+                        print(
+                            f"[spark-gateway] WARNING: alias '{alias}' collides between enabled models '{prev}' and '{mid}'",
+                            file=sys.stderr,
+                            flush=True,
+                        )
                     alias_map[alias] = mid
-                    alias_map[alias.lower()] = mid
+                    alias_map[al_low] = mid
         with self._cond:
             self.models_by_id = models_by_id
             self.alias_map = alias_map
@@ -334,10 +470,24 @@ class ModelLifecycleManager:
             self._save_state_locked()
 
     def reconcile_startup(self) -> None:
-        """Detect any already-running model on port 8000 without interrupting it."""
-        ports = sorted({int(m.get("port", 8000)) for m in self.models_by_id.values()})
-        for port in ports:
-            loaded = self.controller.probe_loaded_models(port=port)
+        """Detect any already-running configured model across all configured ports without interrupting it."""
+        endpoints: list[tuple[str, int, bool, str]] = []
+        seen: set[tuple[str, int, bool, str]] = set()
+        for m in self.models_by_id.values():
+            ep = (
+                str(m.get("host") or "127.0.0.1"),
+                int(m.get("port", 8000)),
+                bool(m.get("no_auth", False)),
+                str(m.get("api_key_env") or ""),
+            )
+            if ep not in seen:
+                seen.add(ep)
+                endpoints.append(ep)
+        for host, port, no_auth, api_key_env in endpoints:
+            try:
+                loaded = self.controller.probe_loaded_models(port=port, host=host, no_auth=no_auth, api_key_env=api_key_env)
+            except TypeError:
+                loaded = self.controller.probe_loaded_models(port=port)
             for advertised in loaded:
                 mid = self.alias_map.get(advertised) or self.alias_map.get(advertised.lower())
                 if mid and mid in self.models_by_id:
@@ -383,6 +533,8 @@ class ModelLifecycleManager:
                     "created": now,
                     "owned_by": f"spark-cluster:{m.get('runtime', 'local')}",
                     "spark_state": mstate,
+                    "port": int(m.get("port", 8000)),
+                    "runtime": m.get("runtime", "local"),
                     "context_length": m.get("context_length"),
                     "nodes": m.get("nodes", []),
                     "verified_live": bool(m.get("verified_live", False)),
@@ -397,9 +549,14 @@ class ModelLifecycleManager:
             idle_remaining = None
             if self.idle_timeout_s > 0 and self.state == "loaded" and not self.active_leases:
                 idle_remaining = round(max(0.0, self.idle_timeout_s - idle_elapsed), 1)
+            active_meta = self.models_by_id.get(self.active_model_id or "")
+            active_backend_url = self.controller.backend_url(active_meta) if active_meta else None
+            active_backend_port = int(active_meta.get("port", 8000)) if active_meta else None
             return {
                 "state": self.state,
                 "active_model": self.active_model_id,
+                "active_backend_url": active_backend_url,
+                "active_backend_port": active_backend_port,
                 "target_model": self.target_model_id,
                 "generation": self.generation,
                 "active_leases": len(self.active_leases),
@@ -870,6 +1027,58 @@ def build_response_obj(
     return obj
 
 
+def _detect_repetition_loop(text: str) -> bool:
+    """Detect verbatim runaway repetition loops in streamed text or tool-call JSON."""
+    if len(text) < 240:
+        return False
+    tail = text[-3600:]
+    n = len(tail)
+    max_p = min(360, n // 5)
+    for p in range(20, max_p + 1):
+        unit = tail[-p:]
+        if tail[n - p * 5:] == unit * 5:
+            stripped = unit.strip()
+            if len(stripped) >= 16 and len(set(stripped)) >= 5:
+                return True
+    norm = tail.replace("\\n", "\n")
+    lines = [ln.strip() for ln in norm.splitlines() if len(ln.strip()) >= 24]
+    if len(lines) >= 6:
+        last6 = lines[-6:]
+        if len(set(last6)) == 1 and len(set(last6[0])) >= 5:
+            return True
+    if len(lines) >= 10:
+        last10 = lines[-10:]
+        evens = last10[0::2]
+        odds = last10[1::2]
+        if (
+            len(set(evens)) == 1
+            and len(set(odds)) == 1
+            and evens[0] != odds[0]
+            and len(set(evens[0] + odds[0])) >= 6
+        ):
+            return True
+    return False
+
+
+def _merge_usage(u1: dict | None, u2: dict | None) -> dict | None:
+    """Combine OpenAI-style usage dicts across a recovery retry or continuation pass."""
+    if not u1:
+        return u2
+    if not u2:
+        return u1
+    merged = copy.deepcopy(u2)
+    merged["prompt_tokens"] = max(int(u1.get("prompt_tokens") or 0), int(u2.get("prompt_tokens") or 0))
+    merged["completion_tokens"] = int(u1.get("completion_tokens") or 0) + int(u2.get("completion_tokens") or 0)
+    merged["total_tokens"] = merged["prompt_tokens"] + merged["completion_tokens"]
+    r1 = int((u1.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+    r2 = int((u2.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+    if r1 or r2:
+        ctd = dict(merged.get("completion_tokens_details") or {})
+        ctd["reasoning_tokens"] = r1 + r2
+        merged["completion_tokens_details"] = ctd
+    return merged
+
+
 def _extract_prompt_meta(chat_req: dict, endpoint: str) -> dict:
     """Extract structured in-RAM prompt metadata & bounded full turns (never persisted to disk)."""
     msgs = chat_req.get("messages") or []
@@ -1055,9 +1264,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def _backend_headers(self) -> dict:
-        key = read_api_key(self.server.key_path)
+    def _backend_headers(self, target: dict | None = None) -> dict:
         hdrs = {"Content-Type": "application/json"}
+        if target and target.get("no_auth"):
+            return hdrs
+        api_key_env = str((target or {}).get("api_key_env") or "")
+        key = os.environ.get(api_key_env, "").strip() if api_key_env else read_api_key(self.server.key_path)
         if key:
             hdrs["Authorization"] = f"Bearer {key}"
         return hdrs
@@ -1074,16 +1286,16 @@ class GatewayHandler(BaseHTTPRequestHandler):
             return None
 
     def _discover_running_container(self) -> str | None:
-        for cmd in (
-            ["docker", "ps", "--format", "{{.Names}}"],
-            ["sg", "docker", "-c", "docker ps --format '{{.Names}}'"],
-        ):
+        cmds: list[list[str]] = [["docker", "ps", "--format", "{{.Names}}"]]
+        if _can_sg_docker():
+            cmds.append(["sg", "docker", "-c", "docker ps --format '{{.Names}}'"])
+        for cmd in cmds:
             try:
-                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=1.5)
+                proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=1.5)
                 if proc.returncode == 0:
                     for name in proc.stdout.splitlines():
                         n = name.strip()
-                        if n and any(tok in n.lower() for tok in ("vllm", "llama", "sglang", "ollama")):
+                        if n and any(tok in n.lower() for tok in ("vllm", "llama", "sglang", "ollama", "m5f", "tensorfold", "ds41")):
                             return n
                     return None
             except Exception:
@@ -1101,12 +1313,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
         ctr = self._discover_running_container()
         if ctr:
             out = ""
-            for cmd in (
-                ["docker", "logs", "--tail", "260", ctr],
-                ["sg", "docker", "-c", f"docker logs --tail 260 {ctr}"],
-            ):
+            log_cmds: list[list[str]] = [["docker", "logs", "--tail", "260", ctr]]
+            if _can_sg_docker():
+                log_cmds.append(["sg", "docker", "-c", f"docker logs --tail 260 {shlex.quote(ctr)}"])
+            for cmd in log_cmds:
                 try:
-                    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=2.5)
+                    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=2.5)
                     if proc.returncode == 0 and proc.stdout:
                         out = proc.stdout
                         break
@@ -1221,7 +1433,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 return
             url = mgr.controller.backend_url(mgr.models_by_id[active]) + "/metrics"
             try:
-                req = urllib.request.Request(url, headers=self._backend_headers(), method="GET")
+                req = urllib.request.Request(url, headers=self._backend_headers(mgr.models_by_id[active]), method="GET")
                 with urllib.request.urlopen(req, timeout=3.0) as up:
                     raw = up.read()
                     self.send_response(up.status)
@@ -1288,6 +1500,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self._handle_responses(body)
             return
 
+        if path == "/v1/messages":
+            self._handle_anthropic_messages(body, count_tokens=False)
+            return
+
+        if path == "/v1/messages/count_tokens":
+            self._handle_anthropic_messages(body, count_tokens=True)
+            return
+
         self._send_json(404, {"error": {"message": f"Unknown endpoint {path}"}})
 
     def _handle_chat_completions(self, body: dict):
@@ -1303,11 +1523,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
             fwd = dict(body)
             fwd["model"] = target["backend_model_id"]
             stream = bool(fwd.get("stream", False))
+            if stream and (target.get("runtime") in ("ds41-fast", "plusten-m5f") or target.get("stream_include_usage")) and "stream_options" not in fwd:
+                fwd["stream_options"] = {"include_usage": True}
             url = mgr.controller.backend_url(target) + "/v1/chat/completions"
             up_req = urllib.request.Request(
                 url,
                 data=json.dumps(fwd).encode("utf-8"),
-                headers=self._backend_headers(),
+                headers=self._backend_headers(target),
                 method="POST",
             )
             t0 = time.monotonic()
@@ -1388,6 +1610,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 t_first = None
                 chunks = 0
                 usage = None
+                spec_info = None
                 fin = "stop"
                 rc_chars = 0
                 out_chars = 0
@@ -1407,6 +1630,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                                     ev = json.loads(val.decode("utf-8"))
                                     if ev.get("usage"):
                                         usage = ev["usage"]
+                                    if ev.get("speculative"):
+                                        spec_info = ev["speculative"]
                                     chs = ev.get("choices") or []
                                     if chs:
                                         if chs[0].get("finish_reason"):
@@ -1487,6 +1712,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         fin = "tool_calls"
                     full_out = "".join(out_buf)
                     full_rc = "".join(rc_buf)
+                    r_tok = int((u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+                    mean_a = float((spec_info or {}).get("tokens_per_round") or 0.0)
                     live_entry.update({
                         "live_phase": "done",
                         "output_preview": re.sub(r"\s+", " ", full_out).strip()[:240],
@@ -1494,6 +1721,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         "output_text": full_out[:32768],
                         "reasoning_chars": rc_chars,
                         "output_chars": out_chars,
+                        "reasoning_tokens": r_tok,
+                        "mean_a": round(mean_a, 2),
                         "tool_calls": _format_tool_calls_list(tcalls),
                         "prompt": pr_tok,
                         "cached": c_tok,
@@ -1508,9 +1737,220 @@ class GatewayHandler(BaseHTTPRequestHandler):
         finally:
             mgr.release_lease(lease_id)
 
+    def _handle_anthropic_messages(self, body: dict, count_tokens: bool = False):
+        mgr: ModelLifecycleManager = self.server.manager
+        requested_model = body.get("model") or mgr.active_model_id or ""
+        endpoint_path = "/v1/messages/count_tokens" if count_tokens else "/v1/messages"
+        try:
+            target_preview = mgr.resolve_model(requested_model, require_enabled=True)
+        except GatewayError as exc:
+            self._send_error_json(exc)
+            return
+
+        if not (target_preview.get("anthropic_messages") or target_preview.get("runtime") == "ds41-fast"):
+            self._send_json(
+                501,
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "not_implemented_error",
+                        "message": f"Model '{target_preview['id']}' does not enable Anthropic {endpoint_path}. Set \"anthropic_messages\": true in models.json if your backend supports it.",
+                    },
+                },
+            )
+            return
+
+        try:
+            lease_id, target = mgr.acquire_lease(requested_model, endpoint="messages")
+        except GatewayError as exc:
+            self._send_error_json(exc)
+            return
+
+        try:
+            fwd = dict(body)
+            fwd["model"] = target["backend_model_id"]
+            stream = bool(fwd.get("stream", False)) and not count_tokens
+            hdrs = self._backend_headers(target)
+            for hname in ("anthropic-version", "anthropic-beta"):
+                hval = self.headers.get(hname)
+                if hval:
+                    hdrs[hname] = hval
+
+            url = mgr.controller.backend_url(target) + endpoint_path
+            up_req = urllib.request.Request(
+                url,
+                data=json.dumps(fwd).encode("utf-8"),
+                headers=hdrs,
+                method="POST",
+            )
+            t0 = time.monotonic()
+            live_entry = None
+            pmeta = None
+            if not count_tokens:
+                synth_msgs = []
+                if fwd.get("system"):
+                    synth_msgs.append({"role": "system", "content": fwd["system"]})
+                for m in fwd.get("messages") or []:
+                    if isinstance(m, dict):
+                        synth_msgs.append(m)
+                pmeta = _extract_prompt_meta({"messages": synth_msgs, "tools": fwd.get("tools") or []}, endpoint_path)
+                live_entry = _make_live_entry(target["id"], pmeta)
+                mgr.record_request(live_entry)
+
+            try:
+                up = urllib.request.urlopen(up_req, timeout=900)
+            except urllib.error.HTTPError as e:
+                if live_entry is not None:
+                    live_entry.update({"live_phase": "done", "finish": "error", "total_s": round(time.monotonic() - t0, 2)})
+                raw = e.read()
+                self.send_response(e.code)
+                self.send_header("Content-Type", e.headers.get("Content-Type", "application/json"))
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            except Exception as e:
+                if live_entry is not None:
+                    live_entry.update({"live_phase": "done", "finish": "error", "total_s": round(time.monotonic() - t0, 2)})
+                self._send_json(502, {"type": "error", "error": {"type": "api_error", "message": f"Upstream error: {e}"}})
+                return
+
+            with up:
+                if not stream:
+                    raw = up.read()
+                    elapsed = max(0.001, time.monotonic() - t0)
+                    if live_entry is not None and pmeta is not None:
+                        try:
+                            j = json.loads(raw.decode("utf-8"))
+                            u = j.get("usage") or {}
+                            in_tok = int(u.get("input_tokens") or pmeta["est_prompt_tok"])
+                            c_tok = int(u.get("cache_read_input_tokens") or 0)
+                            out_tok = int(u.get("output_tokens") or 0)
+                            text_parts = []
+                            think_parts = []
+                            tcalls = []
+                            for blk in j.get("content") or []:
+                                if not isinstance(blk, dict):
+                                    continue
+                                btype = blk.get("type")
+                                if btype == "text":
+                                    text_parts.append(str(blk.get("text") or ""))
+                                elif btype == "thinking":
+                                    think_parts.append(str(blk.get("thinking") or ""))
+                                elif btype == "tool_use":
+                                    tcalls.append({
+                                        "id": str(blk.get("id") or ""),
+                                        "name": str(blk.get("name") or ""),
+                                        "arguments": json.dumps(blk.get("input") or {}),
+                                    })
+                            full_out = "".join(text_parts)
+                            full_rc = "".join(think_parts)
+                            live_entry.update({
+                                "live_phase": "done",
+                                "output_preview": re.sub(r"\s+", " ", full_out).strip()[:240],
+                                "reasoning_text": full_rc[:32768],
+                                "output_text": full_out[:32768],
+                                "reasoning_chars": len(full_rc),
+                                "output_chars": len(full_out),
+                                "tool_calls": _format_tool_calls_list(tcalls),
+                                "prompt": in_tok,
+                                "cached": c_tok,
+                                "hit_pct": round((c_tok / in_tok * 100.0), 1) if in_tok > 0 else 0.0,
+                                "gen": out_tok,
+                                "ttft_ms": round(elapsed * 1000.0, 1),
+                                "total_s": round(elapsed, 2),
+                                "prefill_tps": round(max(0, in_tok - c_tok) / elapsed, 1) if in_tok > 0 else 0.0,
+                                "tps": round(out_tok / elapsed, 2) if out_tok else 0.0,
+                                "finish": str(j.get("stop_reason") or "end_turn"),
+                            })
+                        except Exception:
+                            live_entry["finish"] = "error"
+                    self.send_response(up.status)
+                    self.send_header("Content-Type", up.headers.get("Content-Type", "application/json"))
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+
+                self.send_response(up.status)
+                self.send_header("Content-Type", up.headers.get("Content-Type", "text/event-stream; charset=utf-8"))
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                t_first = None
+                in_tok = pmeta["est_prompt_tok"] if pmeta else 0
+                c_tok = 0
+                out_tok = 0
+                fin = "end_turn"
+                out_buf: list[str] = []
+                rc_buf: list[str] = []
+                try:
+                    for line in up:
+                        if line.startswith(b"data:"):
+                            val = line[5:].strip()
+                            if val:
+                                try:
+                                    ev = json.loads(val.decode("utf-8"))
+                                    etype = ev.get("type")
+                                    if etype == "message_start":
+                                        u = (ev.get("message") or {}).get("usage") or {}
+                                        in_tok = int(u.get("input_tokens") or in_tok)
+                                        c_tok = int(u.get("cache_read_input_tokens") or 0)
+                                    elif etype == "content_block_delta":
+                                        if t_first is None:
+                                            t_first = time.monotonic() - t0
+                                            if live_entry is not None:
+                                                live_entry["ttft_ms"] = round(t_first * 1000.0, 1)
+                                        d = ev.get("delta") or {}
+                                        if d.get("type") == "text_delta" and d.get("text"):
+                                            out_buf.append(d["text"])
+                                            if live_entry is not None:
+                                                live_entry["live_phase"] = "writing"
+                                        elif d.get("type") == "thinking_delta" and d.get("thinking"):
+                                            rc_buf.append(d["thinking"])
+                                            if live_entry is not None:
+                                                live_entry["live_phase"] = "thinking"
+                                    elif etype == "message_delta":
+                                        d = ev.get("delta") or {}
+                                        if d.get("stop_reason"):
+                                            fin = str(d["stop_reason"])
+                                        u = ev.get("usage") or {}
+                                        if u.get("output_tokens"):
+                                            out_tok = int(u["output_tokens"])
+                                except Exception:
+                                    pass
+                        self.wfile.write(line)
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    fin = "cancelled"
+                finally:
+                    if live_entry is not None:
+                        total_s = max(0.001, time.monotonic() - t0)
+                        gen_s = max(0.001, total_s - (t_first or 0.0))
+                        full_out = "".join(out_buf)
+                        full_rc = "".join(rc_buf)
+                        live_entry.update({
+                            "live_phase": "done",
+                            "output_preview": re.sub(r"\s+", " ", full_out).strip()[:240],
+                            "reasoning_text": full_rc[:32768],
+                            "output_text": full_out[:32768],
+                            "reasoning_chars": len(full_rc),
+                            "output_chars": len(full_out),
+                            "prompt": in_tok,
+                            "cached": c_tok,
+                            "hit_pct": round((c_tok / in_tok * 100.0), 1) if in_tok > 0 else 0.0,
+                            "gen": out_tok or len(out_buf),
+                            "ttft_ms": round((t_first or total_s) * 1000.0, 1),
+                            "total_s": round(total_s, 2),
+                            "tps": round((out_tok or len(out_buf)) / gen_s, 2) if (out_tok or out_buf) else 0.0,
+                            "finish": fin,
+                        })
+        finally:
+            mgr.release_lease(lease_id)
+
     def _handle_responses(self, body: dict):
         mgr: ModelLifecycleManager = self.server.manager
-        requested_model = body.get("model") or mgr.active_model_id or "DeepSeek-V4.1-Flash"
+        requested_model = body.get("model") or mgr.active_model_id or ""
         try:
             lease_id, target = mgr.acquire_lease(requested_model, endpoint="responses")
         except GatewayError as exc:
@@ -1519,6 +1959,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
         try:
             chat_req = translate_responses_request(body, target["backend_model_id"])
+            if bool(chat_req.get("stream")) and (target.get("runtime") in ("ds41-fast", "plusten-m5f") or target.get("stream_include_usage")) and "stream_options" not in chat_req:
+                chat_req["stream_options"] = {"include_usage": True}
             pmeta = _extract_prompt_meta(chat_req, "/v1/responses")
             live_resp = _make_live_entry(target["id"], pmeta)
             mgr.record_request(live_resp)
@@ -1532,7 +1974,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             up_req = urllib.request.Request(
                 url,
                 data=json.dumps(chat_req).encode("utf-8"),
-                headers=self._backend_headers(),
+                headers=self._backend_headers(target),
                 method="POST",
             )
             try:
@@ -1635,19 +2077,24 @@ class GatewayHandler(BaseHTTPRequestHandler):
             send_ev("response.created", {"response": build_response_obj(resp_id, model_name, created, "in_progress", [])})
             send_ev("response.in_progress", {"response": build_response_obj(resp_id, model_name, created, "in_progress", [])})
 
+            req_max_out = body.get("max_output_tokens")
+            try:
+                allow_auto_continue = (req_max_out is None) or (int(req_max_out) >= 512)
+            except (TypeError, ValueError):
+                allow_auto_continue = True
+
             output_items = []
             next_out_idx = 0
             reasoning_started = False
             reasoning_idx = None
             reasoning_id = f"rs_{uuid.uuid4().hex[:16]}"
-            reasoning_buf = []
+            reasoning_buf: list[str] = []
+            all_reasoning_parts: list[str] = []
             msg_started = False
             msg_idx = None
             msg_id = f"msg_{uuid.uuid4().hex[:16]}"
-            msg_buf = []
-            tool_state: dict[int, dict] = {}
-            usage = None
-            finish_reason = None
+            msg_buf: list[str] = []
+            all_output_parts: list[str] = []
 
             def close_reasoning():
                 nonlocal reasoning_started
@@ -1663,6 +2110,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 item = {"id": reasoning_id, "type": "reasoning", "summary": [{"type": "summary_text", "text": full_r}]}
                 send_ev("response.output_item.done", {"output_index": reasoning_idx, "item": item})
                 output_items.append(item)
+                reasoning_buf.clear()
                 reasoning_started = False
 
             def close_msg():
@@ -1691,11 +2139,36 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 }
                 send_ev("response.output_item.done", {"output_index": msg_idx, "item": item})
                 output_items.append(item)
+                msg_buf.clear()
                 msg_started = False
 
-            try:
-                with up:
-                    for raw_line in up:
+            def open_upstream(req_payload: dict):
+                req_obj = urllib.request.Request(
+                    url,
+                    data=json.dumps(req_payload).encode("utf-8"),
+                    headers=self._backend_headers(target),
+                    method="POST",
+                )
+                return urllib.request.urlopen(req_obj, timeout=900)
+
+            def run_stream_pass(up_conn, suppress_reasoning_sse: bool = False):
+                nonlocal next_out_idx, reasoning_started, reasoning_idx, reasoning_id
+                nonlocal msg_started, msg_idx, msg_id
+
+                pending_tools: dict[int, dict] = {}
+                pass_usage = None
+                pass_spec = None
+                pass_finish = None
+                loop_detected = None
+                rc_tail = ""
+                rc_chars_since = 0
+                rc_chunks = 0
+                msg_tail = "".join(msg_buf)[-4000:] if msg_buf else ""
+                msg_chars_since = 0
+                msg_chunks = 0
+
+                with up_conn:
+                    for raw_line in up_conn:
                         if not raw_line.startswith(b"data:"):
                             continue
                         data_str = raw_line[5:].strip()
@@ -1706,48 +2179,68 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         except Exception:
                             continue
                         if ev.get("usage"):
-                            usage = ev["usage"]
+                            pass_usage = ev["usage"]
+                        if ev.get("speculative"):
+                            pass_spec = ev["speculative"]
                         choices = ev.get("choices") or []
                         if not choices:
                             continue
                         if choices[0].get("finish_reason"):
-                            finish_reason = choices[0]["finish_reason"]
+                            pass_finish = choices[0]["finish_reason"]
                         delta = choices[0].get("delta") or {}
 
                         rc = delta.get("reasoning_content") or delta.get("reasoning") or ""
                         if rc:
+                            all_reasoning_parts.append(rc)
+                            rc_tail = (rc_tail + rc)[-4000:]
+                            rc_chars_since += len(rc)
+                            rc_chunks += 1
                             live_resp["live_phase"] = "thinking"
-                            if len(reasoning_buf) % 8 == 0:
-                                live_resp["live_snippet"] = _rolling_snippet("".join(reasoning_buf[-20:]) + rc, 135)
-                            if not reasoning_started:
-                                reasoning_idx = next_out_idx
-                                next_out_idx += 1
-                                reasoning_started = True
-                                send_ev("response.output_item.added", {
-                                    "output_index": reasoning_idx,
-                                    "item": {"id": reasoning_id, "type": "reasoning", "summary": []},
-                                })
-                                send_ev("response.reasoning_summary_part.added", {
+                            if rc_chunks % 8 == 1:
+                                live_resp["live_snippet"] = _rolling_snippet(rc_tail[-300:], 135)
+                                live_resp["reasoning_text"] = "".join(all_reasoning_parts)[:32768]
+                            if not suppress_reasoning_sse:
+                                if not reasoning_started:
+                                    reasoning_id = f"rs_{uuid.uuid4().hex[:16]}"
+                                    reasoning_idx = next_out_idx
+                                    next_out_idx += 1
+                                    reasoning_started = True
+                                    send_ev("response.output_item.added", {
+                                        "output_index": reasoning_idx,
+                                        "item": {"id": reasoning_id, "type": "reasoning", "summary": []},
+                                    })
+                                    send_ev("response.reasoning_summary_part.added", {
+                                        "item_id": reasoning_id,
+                                        "output_index": reasoning_idx,
+                                        "summary_index": 0,
+                                        "part": {"type": "summary_text", "text": ""},
+                                    })
+                                reasoning_buf.append(rc)
+                                send_ev("response.reasoning_summary_text.delta", {
                                     "item_id": reasoning_id,
                                     "output_index": reasoning_idx,
                                     "summary_index": 0,
-                                    "part": {"type": "summary_text", "text": ""},
+                                    "delta": rc,
                                 })
-                            reasoning_buf.append(rc)
-                            send_ev("response.reasoning_summary_text.delta", {
-                                "item_id": reasoning_id,
-                                "output_index": reasoning_idx,
-                                "summary_index": 0,
-                                "delta": rc,
-                            })
+                            if len(rc_tail) >= 240 and (rc_chunks % 16 == 0 or rc_chars_since >= 160):
+                                rc_chars_since = 0
+                                if _detect_repetition_loop(rc_tail):
+                                    loop_detected = "reasoning"
+                                    break
 
                         txt = delta.get("content") or ""
                         if txt:
+                            all_output_parts.append(txt)
+                            msg_tail = (msg_tail + txt)[-4000:]
+                            msg_chars_since += len(txt)
+                            msg_chunks += 1
                             live_resp["live_phase"] = "writing"
-                            if len(msg_buf) % 8 == 0:
-                                live_resp["live_snippet"] = _rolling_snippet("".join(msg_buf[-20:]) + txt, 135)
+                            if msg_chunks % 8 == 1:
+                                live_resp["live_snippet"] = _rolling_snippet(msg_tail[-300:], 135)
+                                live_resp["output_text"] = "".join(all_output_parts)[:32768]
                             close_reasoning()
                             if not msg_started:
+                                msg_id = f"msg_{uuid.uuid4().hex[:16]}"
                                 msg_idx = next_out_idx
                                 next_out_idx += 1
                                 msg_started = True
@@ -1774,93 +2267,227 @@ class GatewayHandler(BaseHTTPRequestHandler):
                                 "content_index": 0,
                                 "delta": txt,
                             })
+                            if len(msg_tail) >= 240 and (msg_chunks % 16 == 0 or msg_chars_since >= 160):
+                                msg_chars_since = 0
+                                if _detect_repetition_loop(msg_tail):
+                                    loop_detected = "content"
+                                    break
 
                         for tc in delta.get("tool_calls") or []:
-                            close_reasoning()
-                            close_msg()
                             t_idx = int(tc.get("index", 0))
                             fn = tc.get("function") or {}
                             live_resp["live_phase"] = "tool_call"
                             if fn.get("name"):
                                 live_resp["live_tool"] = fn["name"]
-                            if fn.get("arguments"):
-                                live_resp["live_snippet"] = _rolling_snippet(fn["arguments"], 135)
-                            if t_idx not in tool_state:
-                                out_idx = next_out_idx
-                                next_out_idx += 1
-                                item_id = f"fc_{uuid.uuid4().hex[:16]}"
-                                call_id = tc.get("id") or f"call_{uuid.uuid4().hex[:12]}"
-                                name = fn.get("name") or ""
-                                tool_state[t_idx] = {
-                                    "out_idx": out_idx,
-                                    "item_id": item_id,
-                                    "call_id": call_id,
-                                    "name": name,
+                            if t_idx not in pending_tools:
+                                pending_tools[t_idx] = {
+                                    "item_id": f"fc_{uuid.uuid4().hex[:16]}",
+                                    "call_id": tc.get("id") or f"call_{uuid.uuid4().hex[:12]}",
+                                    "name": fn.get("name") or "",
                                     "args": [],
+                                    "tail": "",
+                                    "chars_since": 0,
+                                    "chunks": 0,
                                 }
-                                send_ev("response.output_item.added", {
-                                    "output_index": out_idx,
-                                    "item": {
-                                        "id": item_id,
-                                        "type": "function_call",
-                                        "status": "in_progress",
-                                        "call_id": call_id,
-                                        "name": name,
-                                        "arguments": "",
-                                    },
-                                })
                             else:
-                                if fn.get("name") and not tool_state[t_idx]["name"]:
-                                    tool_state[t_idx]["name"] = fn["name"]
+                                if fn.get("name") and not pending_tools[t_idx]["name"]:
+                                    pending_tools[t_idx]["name"] = fn["name"]
                             arg_delta = fn.get("arguments") or ""
                             if arg_delta:
-                                tool_state[t_idx]["args"].append(arg_delta)
-                                send_ev("response.function_call_arguments.delta", {
-                                    "item_id": tool_state[t_idx]["item_id"],
-                                    "output_index": tool_state[t_idx]["out_idx"],
-                                    "delta": arg_delta,
-                                })
+                                st = pending_tools[t_idx]
+                                st["args"].append(arg_delta)
+                                st["tail"] = (st["tail"] + arg_delta)[-4000:]
+                                st["chars_since"] += len(arg_delta)
+                                st["chunks"] += 1
+                                if st["chunks"] % 8 == 1:
+                                    live_resp["live_snippet"] = _rolling_snippet(st["tail"][-300:], 135)
+                                if len(st["tail"]) >= 240 and (st["chunks"] % 16 == 0 or st["chars_since"] >= 160):
+                                    st["chars_since"] = 0
+                                    if _detect_repetition_loop(st["tail"]):
+                                        loop_detected = "tool_call"
+                                        break
+                        if loop_detected:
+                            break
+
+                return pass_finish, loop_detected, pending_tools, pass_usage, pass_spec
+
+            def build_recovery_req(nudge: str, force_low_effort: bool = False) -> dict:
+                r = copy.deepcopy(chat_req)
+                cur_t = float(r.get("temperature") if r.get("temperature") is not None else 0.6)
+                r["temperature"] = round(min(0.95, cur_t + 0.15), 2)
+                if force_low_effort:
+                    r["reasoning_effort"] = "low"
+                msgs = list(r.get("messages") or [])
+                if msgs and msgs[-1].get("role") == "user" and isinstance(msgs[-1].get("content"), str):
+                    msgs[-1] = dict(msgs[-1])
+                    msgs[-1]["content"] = msgs[-1]["content"] + "\n\n" + nudge
+                else:
+                    msgs.append({"role": "user", "content": nudge})
+                r["messages"] = msgs
+                return r
+
+            try:
+                finish_reason, loop_detected, pending_tools, usage, spec_info_resp = run_stream_pass(up)
+
+                need_tool_recovery = (
+                    loop_detected == "tool_call"
+                    or (finish_reason == "length" and bool(pending_tools) and allow_auto_continue)
+                )
+                need_reasoning_recovery = (
+                    loop_detected == "reasoning"
+                    or (finish_reason == "length" and allow_auto_continue and not msg_buf and not pending_tools)
+                )
+                need_content_loop_recovery = (loop_detected == "content")
+
+                if need_tool_recovery or need_reasoning_recovery or need_content_loop_recovery:
+                    close_reasoning()
+                    close_msg()
+                    pending_tools.clear()
+                    if need_tool_recovery:
+                        rec_reason = "tool_call_loop_retry" if loop_detected else "tool_call_length_retry"
+                        nudge = (
+                            "[System recovery: Your previous tool call entered a repetition loop or hit "
+                            "the output token limit and was aborted before execution. Do NOT repeat text "
+                            "or write large files in one tool call. Immediately make one concise, valid "
+                            "tool call (<=150 lines) or give a brief direct status reply.]"
+                        )
+                    elif need_reasoning_recovery:
+                        rec_reason = "reasoning_loop_retry" if loop_detected else "reasoning_length_retry"
+                        nudge = (
+                            "[System recovery: Your thinking looped or hit the output token limit before "
+                            "producing an answer. Stop deliberating and immediately emit one concise "
+                            "tool call or direct answer.]"
+                        )
+                    else:
+                        rec_reason = "content_loop_retry"
+                        nudge = (
+                            "[System recovery: Your previous text output entered a repetition loop and "
+                            "was stopped. Do NOT repeat prior text. Concisely finish the response or "
+                            "emit the next tool call.]"
+                        )
+                    live_resp["recovery"] = rec_reason
+                    live_resp["live_phase"] = "recovering"
+                    print(
+                        f"[spark-gateway] {live_resp['req_id']} auto-recovery ({rec_reason}); retrying once",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    try:
+                        retry_req = build_recovery_req(nudge, force_low_effort=need_reasoning_recovery)
+                        up2 = open_upstream(retry_req)
+                        finish2, loop2, pending_tools2, usage2, spec2 = run_stream_pass(up2)
+                        finish_reason = finish2
+                        loop_detected = loop2
+                        pending_tools = pending_tools2
+                        usage = _merge_usage(usage, usage2)
+                        spec_info_resp = spec2 or spec_info_resp
+                    except Exception as rec_exc:
+                        print(
+                            f"[spark-gateway] {live_resp['req_id']} recovery retry failed: {rec_exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                elif (
+                    finish_reason == "length"
+                    and not loop_detected
+                    and not pending_tools
+                    and msg_buf
+                    and allow_auto_continue
+                ):
+                    live_resp["recovery"] = "length_continue"
+                    live_resp["live_phase"] = "continuing"
+                    try:
+                        cont_req = copy.deepcopy(chat_req)
+                        cont_req["messages"] = list(cont_req.get("messages") or []) + [
+                            {"role": "assistant", "content": "".join(msg_buf)},
+                            {
+                                "role": "user",
+                                "content": "Continue seamlessly from the exact character where you stopped without repeating any prior text.",
+                            },
+                        ]
+                        up2 = open_upstream(cont_req)
+                        finish2, loop2, pending_tools2, usage2, spec2 = run_stream_pass(
+                            up2, suppress_reasoning_sse=True
+                        )
+                        finish_reason = finish2
+                        loop_detected = loop2
+                        pending_tools = pending_tools2
+                        usage = _merge_usage(usage, usage2)
+                        spec_info_resp = spec2 or spec_info_resp
+                    except Exception as cont_exc:
+                        print(
+                            f"[spark-gateway] {live_resp['req_id']} auto-continue failed: {cont_exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
 
                 close_reasoning()
                 close_msg()
-                for t_idx in sorted(tool_state):
-                    st = tool_state[t_idx]
-                    full_args = "".join(st["args"]) or "{}"
-                    send_ev("response.function_call_arguments.done", {
-                        "item_id": st["item_id"],
-                        "output_index": st["out_idx"],
-                        "arguments": full_args,
-                    })
-                    item = {
-                        "id": st["item_id"],
-                        "type": "function_call",
-                        "status": "completed",
-                        "call_id": st["call_id"],
-                        "name": st["name"],
-                        "arguments": full_args,
-                    }
-                    send_ev("response.output_item.done", {"output_index": st["out_idx"], "item": item})
-                    output_items.append(item)
 
-                is_incomplete = finish_reason == "length"
+                emitted_tcalls = []
+                if pending_tools and loop_detected != "tool_call":
+                    for t_idx in sorted(pending_tools):
+                        st = pending_tools[t_idx]
+                        out_idx = next_out_idx
+                        next_out_idx += 1
+                        full_args = "".join(st["args"]) or "{}"
+                        send_ev("response.output_item.added", {
+                            "output_index": out_idx,
+                            "item": {
+                                "id": st["item_id"],
+                                "type": "function_call",
+                                "status": "in_progress",
+                                "call_id": st["call_id"],
+                                "name": st["name"],
+                                "arguments": "",
+                            },
+                        })
+                        send_ev("response.function_call_arguments.delta", {
+                            "item_id": st["item_id"],
+                            "output_index": out_idx,
+                            "delta": full_args,
+                        })
+                        send_ev("response.function_call_arguments.done", {
+                            "item_id": st["item_id"],
+                            "output_index": out_idx,
+                            "arguments": full_args,
+                        })
+                        item = {
+                            "id": st["item_id"],
+                            "type": "function_call",
+                            "status": "completed",
+                            "call_id": st["call_id"],
+                            "name": st["name"],
+                            "arguments": full_args,
+                        }
+                        send_ev("response.output_item.done", {"output_index": out_idx, "item": item})
+                        output_items.append(item)
+                        emitted_tcalls.append({
+                            "id": st["call_id"],
+                            "name": st["name"],
+                            "arguments": full_args,
+                        })
+
+                is_incomplete = (finish_reason == "length") or (loop_detected is not None)
                 total_s = max(0.001, time.monotonic() - t0)
                 u = usage or {}
                 pr_tok = int(u.get("prompt_tokens") or pmeta["est_prompt_tok"])
                 c_tok = int((u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
-                gen_tok = int(u.get("completion_tokens") or (len(reasoning_buf) + len(msg_buf)))
-                tcalls = [
-                    {"id": st["call_id"], "name": st["name"], "arguments": "".join(st["args"]) or "{}"}
-                    for _, st in sorted(tool_state.items())
-                ]
-                full_out = "".join(msg_buf)
-                full_rc = "".join(reasoning_buf)
+                gen_tok = int(u.get("completion_tokens") or (len(all_reasoning_parts) + len(all_output_parts)))
+                full_out = "".join(all_output_parts)
+                full_rc = "".join(all_reasoning_parts)
+                r_tok = int((u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+                mean_a = float((spec_info_resp or {}).get("tokens_per_round") or 0.0)
                 live_resp.update({
+                    "live_phase": "done",
                     "output_preview": re.sub(r"\s+", " ", full_out).strip()[:240],
                     "reasoning_text": full_rc[:32768],
+                    "reasoning_tokens": r_tok,
+                    "mean_a": round(mean_a, 2),
                     "output_text": full_out[:32768],
                     "reasoning_chars": len(full_rc),
                     "output_chars": len(full_out),
-                    "tool_calls": _format_tool_calls_list(tcalls),
+                    "tool_calls": _format_tool_calls_list(emitted_tcalls),
                     "prompt": pr_tok,
                     "cached": c_tok,
                     "hit_pct": round((c_tok / pr_tok * 100.0), 1) if pr_tok > 0 else 0.0,
@@ -1868,7 +2495,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     "ttft_ms": round(total_s * 1000.0, 1),
                     "total_s": round(total_s, 2),
                     "tps": round(gen_tok / total_s, 2) if gen_tok else 0.0,
-                    "finish": finish_reason or ("tool_calls" if tcalls else "stop"),
+                    "finish": finish_reason or ("loop_aborted" if loop_detected else ("tool_calls" if emitted_tcalls else "stop")),
                 })
                 final_ev = "response.incomplete" if is_incomplete else "response.completed"
                 send_ev(final_ev, {

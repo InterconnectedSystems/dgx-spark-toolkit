@@ -24,6 +24,7 @@ HEAD_IP="${SPARK_NODE1_DAC_IP:-10.77.0.1}"
 PEER_IP="${SPARK_NODE2_DAC_IP:-10.77.0.2}"
 ETH_IF="${SPARK_DAC_ETH_IF0:-enp1s0f0np0}"
 IB_IF="${VLLM_IB_IF:-rocep1s0f0,roceP2p1s0f0}"
+VLLM_PORT="${VLLM_PORT:-8000}"
 MASTER_PORT="${VLLM_MASTER_PORT:-29501}"
 MAX_MODEL_LEN="${VLLM_MAX_LEN:-${GLM53_MAX_LEN:-750000}}"
 MAX_NUM_SEQS="${VLLM_MAX_SEQS:-${GLM53_MAX_SEQS:-4}}"
@@ -41,10 +42,13 @@ fi
 docker_local() {
     if docker info >/dev/null 2>&1; then
         docker "$@"
-    else
+    elif id -nG 2>/dev/null | grep -qw docker; then
         local q
         printf -v q '%q ' docker "$@"
         sg docker -c "${q}"
+    else
+        echo "ERROR: Cannot talk to Docker daemon. Add yourself to the docker group: sudo usermod -aG docker \$USER" >&2
+        return 1
     fi
 }
 
@@ -74,7 +78,7 @@ run_container_args() {
     printf '%s' "${prefix}vllm serve ${MODEL_CTR_DIR} \
       --served-model-name ${SERVED_NAME} \
       --host 127.0.0.1 \
-      --port 8000 \
+      --port ${VLLM_PORT} \
       --tensor-parallel-size 2 \
       --mamba-cache-mode align \
       --enable-prefix-caching \
@@ -136,8 +140,8 @@ do_start() {
     fi
     do_stop
 
-    if ss -H -ltn "( sport = :8000 or sport = :${MASTER_PORT} )" | grep -q .; then
-        echo "ERROR: Port 8000 or ${MASTER_PORT} is still in use." >&2
+    if ss -H -ltn "( sport = :${VLLM_PORT} or sport = :${MASTER_PORT} )" | grep -q .; then
+        echo "ERROR: Port ${VLLM_PORT} or ${MASTER_PORT} is still in use." >&2
         exit 1
     fi
 
@@ -191,7 +195,7 @@ dcmd run -d --name "${CONTAINER}" \
 REMOTE
 
     sleep 3
-    echo "=== 2. Starting Spark 1 head (--node-rank 0, 127.0.0.1:8000 + Bearer auth) ==="
+    echo "=== 2. Starting Spark 1 head (--node-rank 0, 127.0.0.1:${VLLM_PORT} + Bearer auth) ==="
     docker_local run -d --name "${CONTAINER}" \
       --privileged --gpus all --ipc host --network host --shm-size=16g \
       --ulimit nofile=1048576:1048576 --ulimit memlock=-1 --ulimit stack=67108864 \
@@ -231,9 +235,9 @@ REMOTE
       --entrypoint /bin/bash \
       "${IMAGE}" -lc "${head_cmd}"
 
-    echo "Launch requested for ${SERVED_NAME} (${MAX_MODEL_LEN} ctx, TP=2, Dual-Rail RoCE)."
-    echo "Monitor loading with: bash tools/glm53-vllm.sh logs s1"
-    echo "Check readiness with: bash tools/glm53-vllm.sh status"
+    echo "Launch requested for ${SERVED_NAME} (${MAX_MODEL_LEN} ctx, TP=2, Dual-Rail RoCE, 127.0.0.1:${VLLM_PORT})."
+    echo "Monitor loading with: bash cluster/dual-vllm.sh logs s1"
+    echo "Check readiness with: bash cluster/dual-vllm.sh status"
 }
 
 do_status() {
@@ -241,12 +245,12 @@ do_status() {
     docker_local ps -a --filter "name=${CONTAINER}" --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'
     echo "=== Spark 2 ==="
     ssh_peer "(docker ps -a --filter 'name=${CONTAINER}' --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}' || sg docker -c \"docker ps -a --filter 'name=${CONTAINER}' --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'\")"
-    echo "=== API Health ==="
-    if curl -fsS --max-time 3 http://127.0.0.1:8000/health; then
+    echo "=== API Health (127.0.0.1:${VLLM_PORT}) ==="
+    if curl -fsS --max-time 3 "http://127.0.0.1:${VLLM_PORT}/health"; then
         echo "OK (/health 200)"
         local k
         k="$(tr -d '\r\n' < "${KEY_FILE}")"
-        curl -fsS --max-time 5 -H "Authorization: Bearer ${k}" http://127.0.0.1:8000/v1/models
+        curl -fsS --max-time 5 -H "Authorization: Bearer ${k}" "http://127.0.0.1:${VLLM_PORT}/v1/models"
         echo ""
     else
         echo "API not ready yet (loading or stopped)."

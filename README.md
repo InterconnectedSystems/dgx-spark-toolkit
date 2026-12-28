@@ -1,46 +1,86 @@
 # DGX Spark Cluster Toolkit
 
-**Open-source telemetry GUI, multi-model on-demand gateway, Dual-Rail 200G RoCE optimizer, and diagnostics for single-node and dual-node NVIDIA DGX Spark (GB10) clusters.**
+**Open-source interactive SSH TUI, PyQt5 telemetry GUI, multi-model on-demand gateway, Dual-Rail 200G RoCE optimizer, and diagnostics for single-node and dual-node NVIDIA DGX Spark (GB10) clusters.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-76b900.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-38bdf8.svg)](https://www.python.org/)
-[![Release ZIP](https://img.shields.io/badge/Release-v1.0.0%20ZIP-a855f7.svg)](dist/dgx-spark-toolkit-v1.0.0.zip)
+[![Release ZIP](https://img.shields.io/badge/Release-v1.1.0%20ZIP-a855f7.svg)](dist/dgx-spark-toolkit-v1.1.0.zip)
 
 ![DGX Spark Cluster Telemetry & Control Deck](docs/screenshots/dashboard-overview.png)
 
 ---
 
+## What's New in `v1.1.0`
+
+- **Enhanced Interactive SSH TUI (`spark-telemetry`):** Designed for monitoring over SSH alongside coding sessions (`tmux` / Windows Terminal / macOS Terminal). Includes rolling throughput/GPU/RDMA sparklines, color-coded KV & unified RAM bars, live `▶ IN-FLIGHT` phase banner, an interactive **Request Inspector** (`↑/↓` + `Enter`), a built-in **`m` `spark-switch` Model Manager overlay** (switch or unload models without leaving telemetry), plus `--compact` and `--ascii` modes. The `aarch64` **PyQt5 Desktop GUI (`--gui`) remains unchanged**.
+- **New Engine Support:** Native Prometheus parsers and telemetry for **PlusTen / Mistral-5-Flash (`m5f_*` MTP + Copy Draft)**, **ds41-fast (`ds41_*` SAM + VMM KV)**, and **TensorFold (`tensorfold:*`)**, alongside **vLLM**, **WarpGrid**, **llama.cpp**, **SGLang**, and **Ollama / Generic OpenAI**.
+- **Custom Models & Custom Ports Out of the Box:**
+  - `spark-gateway` now supports `"runtime": "external"` (proxy any already-running local OpenAI server on any port without lifecycle stop/start) and `"runtime": "command"` (custom `start_cmd` / `stop_cmd` on any port), plus pre-flight `model_dir` validation, Anthropic `/v1/messages` passthrough, and Responses API repetition-loop recovery.
+  - All CLI tools (`spark-telemetry`, `spark-switch`, `spark-gateway`, `bench-perf.py`, `spark-gpu-check`, `verify-lan.py`) automatically load `~/.config/dgx-spark-toolkit/cluster.env` and honor custom `GATEWAY_PORT`, `SPARK_GATEWAY_URL`, `VLLM_PORT`, and `SPARK_KEY_PATH`.
+  - `spark-telemetry` auto-discovers the active backend port from `spark-gateway` and falls back to probing common local ports (`:8000`, `:4000`, `:8080`, `:11434`, `:30000`, `:8888`, `:8889`, `:8199`).
+- **Fresh DGX Spark Onboarding Fixes:** Fixed symlink `realpath` resolution for `~/.local/bin/spark-switch` and `spark-gateway`, automatic `0600` API key generation in `install-gateway.sh`, single-Spark peer-probe backoff (`PEER_MEM_URL="none"`), `sudo` `cluster.env` resolution in `optimize-cluster.sh`, `systemd` boot ordering fix (`After=network-online.target`), and `--peer` `cluster.env` sync.
+
+---
+
 ## Why This Toolkit Exists
 
-Running large local AI models across one or two **NVIDIA DGX Spark (GB10, 121.7 GiB unified RAM per node)** systems involves moving parts that standard GPU monitors don't surface together: speculative decoding efficiency (MTP / DSpark / Eagle), KV cache utilization, prefix cache savings, Dual-Rail 200GbE Socket-Direct RoCE balance, combined dual-node unified memory, GPU boost-clock throttle guards, and live visibility into what the model is actually doing mid-prompt.
+Running large local AI models across one or two **NVIDIA DGX Spark (GB10, 121.7 GiB unified RAM per node)** systems involves moving parts that standard GPU monitors don't surface together: speculative decoding efficiency (MTP / DSpark / SAM / Copy Draft / Eagle), KV cache utilization, prefix cache savings, Dual-Rail 200GbE Socket-Direct RoCE balance, combined dual-node unified memory, GPU boost-clock throttle guards, and live visibility into what the model is actually doing mid-prompt.
 
-This repository packages the complete, battle-tested toolset — **100% private, loopback-by-default, zero cloud telemetry** — with a one-command desktop installer and a ready-to-download release ZIP.
+This repository packages the complete, battle-tested toolset — **100% private, loopback-by-default, zero cloud telemetry** — with one-command installers and a ready-to-download release ZIP.
 
 ---
 
 ## Flagship Tool: DGX Spark Telemetry & Control Deck (`telemetry/`)
 
-A universal, cross-engine **CLI (Rich)** and **Desktop GUI (PyQt5 Dark-Obsidian)** observability & model-control dashboard designed for both cluster engineers and newcomers.
+A universal, cross-engine **Interactive SSH TUI (Rich)** and **Desktop GUI (PyQt5 Dark-Obsidian)** observability & model-control dashboard designed for both cluster engineers and newcomers.
 
 ### Engine & Platform Compatibility
 
 | Engine / Backend | Auto-Detected Metrics | Model Switching | Live Prompt & Tool Tracing |
 | --- | --- | --- | --- |
 | **vLLM** (`b12x`, FP4/FP8, MTP) | Live/avg tok/s, prefill tok/s, ITL, 5-step MTP waterfall, KV %, preemptions, prefix hit % | Via `spark-gateway` | Via `spark-gateway` |
-| **WarpGrid** (EXL3, DSpark) | Live/avg tok/s, DSpark accept rate, KV %, prefix hit %, journal request log | Via `spark-gateway` | Via `spark-gateway` |
+| **PlusTen** (`Mistral-5-Flash` TP2) | `m5f_*` KV chunks, 6-position MTP + Copy Draft acceptance, decode tok/s, prefix checkpoints | Via `spark-gateway` | Via `spark-gateway` |
+| **ds41-fast** (`DeepSeek-V4.1-Flash`) | `ds41_*` VMM KV pool, SAM + draft acceptance, prefix reuse, vision cache, fault counters | Via `spark-gateway` | Via `spark-gateway` |
+| **TensorFold** (`EXL3`) | `tensorfold:*` FP8 MLA KV, decode/prefill tok/s, MTP acceptance, active lanes | Via `spark-gateway` | Via `spark-gateway` |
+| **WarpGrid** (`EXL3`, DSpark) | Live/avg tok/s, DSpark accept rate, KV %, prefix hit %, journal request log | Via `spark-gateway` | Via `spark-gateway` |
 | **llama.cpp** (`llama-server`) | Prometheus `/metrics` (`llamacpp:*`), slot activity, KV cache, tok/s | Direct / Gateway | Via `spark-gateway` |
 | **SGLang** | Prometheus `/metrics` (`sglang:*`), Eagle speculation, KV usage | Direct / Gateway | Via `spark-gateway` |
-| **Generic OpenAI API** | `/v1/models` health + universal `spark-gateway` tracing | Direct / Gateway | Via `spark-gateway` |
+| **Ollama / Generic OpenAI API** | `/v1/models` health + universal `spark-gateway` tracing | Direct / Gateway | Via `spark-gateway` |
 
 - **Platforms:** Linux (NVIDIA GB10 / CUDA, ROCm, RDMA/RoCE), macOS (Apple Silicon unified memory), and Windows.
 
 ---
 
-### Full Capability Breakdown
+### Interactive SSH Terminal UI (`spark-telemetry`)
+
+Run `spark-telemetry` directly in any SSH terminal (including Windows Terminal / PowerShell over SSH alongside a coding agent):
+
+```bash
+spark-telemetry                                    # Interactive SSH TUI (auto-discovers local ports)
+spark-telemetry --compact                          # Force compact 2-column layout for split panes
+spark-telemetry --ascii                            # Pure ASCII bars/sparklines (for basic terminals)
+spark-telemetry --url http://127.0.0.1:8080        # Point directly at a custom backend port
+spark-telemetry --gateway-url http://127.0.0.1:4100 # Point at a custom spark-gateway port
+spark-telemetry --once                             # Single static snapshot
+spark-telemetry --json                             # Machine-readable JSON snapshot
+```
+
+**Interactive Keybindings (SSH TUI):**
+- **`↑` / `↓` (or `j` / `k`)** — Select a row in Recent Inference Requests (or scroll inside Inspector / select a model in Switcher).
+- **`Enter` (or `i`)** — Open the **Request Inspector** for the selected request (full prompt, tool calls, reasoning trace, output, and token/cache stats).
+- **`m`** — Open the built-in **`spark-switch` Model Manager** overlay (`Enter` to non-interruptively switch models, `u` to unload GPU RAM, `r` to refresh, `Esc`/`m` to return).
+- **`c`** — Toggle between Full 4-column and Compact 2-column layout.
+- **`p`** — Pause / resume live sampling.
+- **`r`** — Force immediate refresh.
+- **`q`** — Quit cleanly.
+
+---
+
+### Desktop GUI (`spark-telemetry --gui`) Capabilities
 
 #### 1. Six Real-Time KPI Cards
 - **Decode Speed** — Live token generation rate (`t/s`), session average, inter-token latency (`ms/t`), and prompt prefill throughput (`Pre K/s`).
-- **MTP / DSpark / Eagle Speculation** — Tokens accepted per forward step (`X.XX /step`), overall acceptance %, total session output tokens, and a **5-step draft acceptance waterfall** (`P1` → `P5`).
+- **MTP / DSpark / SAM / Copy Draft / Eagle Speculation** — Tokens accepted per forward step (`X.XX /step`), overall acceptance %, total session output tokens, and a **draft acceptance waterfall** (`P1` → `P5`/`P6`).
 - **Slots & KV Cache** — Active concurrent slots (`X/Y`), KV cache token footprint vs. total pool capacity, completed requests, and an automatic amber alert if preemptions occur.
 - **Prompt & Prefix Cache** — Prefix cache hit rate (%), average prompt size, newly computed vs. cached tokens reused, and prefill compute time saved.
 - **Cluster GPUs & Power** — Combined dual-node wattage (`W`), energy efficiency (`tok/W`), per-node boost clocks (`MHz`) and chip temperatures (`°C`), plus an automatic **red thermal-throttle guard** if either GPU dips below `1800 MHz` under load.
@@ -57,85 +97,107 @@ Every KPI card, graph, and bottom panel includes a subtle circled **`ⓘ`** badg
 
 ![Learn Mode Glowing Info Badges](docs/screenshots/dashboard-learn-mode.png)
 
-Clicking any **`ⓘ`** opens a floating dark-glass overlay that translates **your live cluster numbers right now** into plain English (e.g., converting `tok/s` into words/sec vs. human reading speed, explaining KV cache and prefix hits without jargon, and showing "What's healthy" rules of thumb):
+Clicking any **`ⓘ`** opens a floating dark-glass overlay that translates **your live cluster numbers right now** into plain English:
 
 ![Live-Annotated Floating Info Popovers](docs/screenshots/metric-guide-popover.png)
 
 #### 4. `LIVE NOW` Activity Banner & 4-Tab Request Inspector
-When routed through `spark-gateway` (`127.0.0.1:4000`), the dashboard shows **exactly what the AI is doing at any second** — `● PREFILLING`, `● THINKING`, `● CALLING <tool_name>`, or `● WRITING` — with a rolling live snippet.
+When routed through `spark-gateway`, the dashboard shows **exactly what the AI is doing at any second** — `● PREFILLING`, `● THINKING`, `● CALLING <tool_name>`, or `● WRITING` — with a rolling live snippet.
 
 Clicking the `LIVE NOW` banner or any row in the recent inference table opens the **4-Tab Request Inspector** (in-RAM only, never written to disk, with a one-click `Redact text` privacy toggle):
-- **Overview & Tool Calls** — Latest prompt, every invoked tool call with pretty-printed JSON arguments, and attached tool schemas.
-- **Full Prompt & Turns** — Complete multi-turn message history (`system`, `user`, `assistant`, `tool`).
-- **Reasoning & Output** — Separate reasoning/thought trace and assistant response text.
-- **Raw Trace JSON** — Full structured trace with one-click copy.
 
 ![4-Tab Request Inspector](docs/screenshots/request-inspector.png)
 
 #### 5. Instant Multi-Page Dark-Obsidian PDF Snapshot Exporter
-Clicking **`PDF`** in the header freezes both the **exact dashboard layout** and **every full inference trace** at the millisecond of button depression (before the Save dialog opens), generating a crisp, dark-themed Landscape Letter PDF:
-- **Page 1:** Full-bleed dashboard overview snapshot with timestamp, host, and active engine metadata.
-- **Page 2+:** Automatically paginated expanded cards for every captured inference row — prompts, pretty-printed tool-call JSON, reasoning traces, outputs, and conversation turn summaries with clean page continuations.
+Clicking **`PDF`** in the header freezes both the dashboard layout and every full inference trace at the millisecond of button press, generating a crisp, dark-themed Landscape Letter PDF:
 
 ![Multi-Page PDF Report Preview](docs/screenshots/pdf-report-preview.png)
 
-#### 6. Header Model Control Deck
-Switch between local models (`Switch`), unload the active model to reclaim RAM (`Unload`), and monitor the idle auto-unload countdown (`Idle: 14m02s`) directly from the header bar.
-
 ---
 
-### Installing the Telemetry Tool (GUI Icon + App Menu + Peer Node)
-
-The included installer (`telemetry/install-telemetry.sh`) sets up the CLI command (`spark-telemetry`), GUI launcher (`spark-telemetry-gui`), scalable SVG icon, Linux desktop application menu entry, and Desktop shortcut:
+## Fresh DGX Spark Quick Start (Single-Node or Dual-Node)
 
 ```bash
-# 1. Check optional Python dependencies (Ubuntu/Debian: sudo apt install -y python3-pyqt5 python3-rich)
-bash telemetry/install-telemetry.sh --check-deps
+# Option A — Download & extract the release ZIP
+unzip dgx-spark-toolkit-v1.1.0.zip
+cd dgx-spark-toolkit
 
-# 2. Install locally on Node 1 (CLI + GUI + SVG icon + App Menu & Desktop shortcut)
+# Option B — Clone via Git
+git clone https://github.com/InterconnectedSystems/dgx-spark-toolkit.git
+cd dgx-spark-toolkit
+
+# 1. Install optional Python packages (Rich for SSH TUI, PyQt5 for Desktop GUI)
+sudo apt-get update && sudo apt-get install -y python3-rich python3-pyqt5
+
+# 2. Optional: configure hostnames, custom ports, or single-node mode
+mkdir -p ~/.config/dgx-spark-toolkit
+cp config/cluster.env.example ~/.config/dgx-spark-toolkit/cluster.env
+# For a single DGX Spark, set PEER_MEM_URL="none" in cluster.env to skip peer probing.
+
+# 3. Install Telemetry (CLI + SSH TUI + Desktop GUI icon)
 bash telemetry/install-telemetry.sh
 
-# 3. Optional: Also install on Node 2 and enable its read-only DAC memory/GPU agent (port 4001)
+# Optional (2-Spark cluster): also install on Node 2 + enable its DAC memory/GPU agent
 bash telemetry/install-telemetry.sh --peer user@10.77.0.2 --ssh-key ~/.ssh/id_ed25519_spark_peer
 
-# 4. Launch GUI or terminal dashboard
-spark-telemetry --gui      # Desktop GUI (or click the "DGX Spark Telemetry" icon)
-spark-telemetry            # Live Rich terminal dashboard
-spark-telemetry --once     # Single terminal snapshot
-spark-telemetry --json     # Raw JSON output for scripting
+# 4. Launch telemetry immediately (auto-detects running vLLM, Ollama, llama.cpp, SGLang, etc.)
+export PATH="$HOME/.local/bin:$PATH"
+spark-telemetry          # Interactive SSH TUI
+spark-telemetry --gui    # Desktop GUI (on local display / VNC)
 ```
 
-To cleanly remove all launchers and desktop icons:
+### Installing the Multi-Model Gateway (`spark-gateway` & `spark-switch`)
+
 ```bash
-bash telemetry/install-telemetry.sh --uninstall
+# Generates a 0600 API key automatically if missing, creates gateway/models.json, and installs the systemd user unit
+bash gateway/install-gateway.sh
+
+# Edit gateway/models.json to enable your downloaded models or already-running servers, then start:
+systemctl --user enable --now spark-gateway.service
+
+# Optional: keep user services alive after closing SSH sessions
+sudo loginctl enable-linger "$USER"
+
+# Verify gateway & list models
+spark-switch status
+spark-switch test
 ```
 
 ---
 
-## High-Level Breakdown of the Toolkit & Release ZIP
+## Using Custom Models & Custom Ports
 
-Download the ready-to-use release archive directly from [`dist/dgx-spark-toolkit-v1.0.0.zip`](dist/dgx-spark-toolkit-v1.0.0.zip) (with SHA-256 verification in [`dist/dgx-spark-toolkit-v1.0.0.zip.sha256`](dist/dgx-spark-toolkit-v1.0.0.zip.sha256)), or clone this repository.
+You do **not** need our specific model list or default ports (`:4000`, `:8000`) to use this toolkit:
 
-### Archive Layout
+1. **Custom Gateway Port:** Edit `~/.config/dgx-spark-toolkit/cluster.env` and set `GATEWAY_PORT="4100"` (or `SPARK_GATEWAY_URL="http://127.0.0.1:4100"`). Restart `spark-gateway.service`. Every CLI tool (`spark-telemetry`, `spark-switch`, `bench-perf.py`, `verify-lan.py`) automatically reads `cluster.env`, or you can override per command with `--gateway-url http://127.0.0.1:4100`.
+2. **Already-Running Server on Any Port (`"runtime": "external"`):** Add an entry to `gateway/models.json` with `"runtime": "external"`, `"port": 11434` (Ollama), `8080` (`llama-server`), `30000` (SGLang), etc., `"no_auth": true` if your backend doesn't require a Bearer key, and `"enabled": true`. Run `spark-switch reload`. `spark-gateway` proxies requests, captures live traces for the Request Inspector, and never stops your external server.
+3. **Custom On-Demand Launcher (`"runtime": "command"`):** Add `"runtime": "command"`, `"port": <your_port>`, `"start_cmd": [...]`, `"stop_cmd": [...]`, and `"model_dir": "/path/to/weights"` in `gateway/models.json`. `spark-gateway` validates `model_dir` before launch and manages switching + idle auto-unload automatically.
+4. **Telemetry Without `spark-gateway`:** Just run `spark-telemetry` (auto-probes common local ports) or `spark-telemetry --url http://127.0.0.1:<your_port>`.
+
+---
+
+## Archive Layout & Tool Summary
+
+Download the ready-to-use release archive directly from [`dist/dgx-spark-toolkit-v1.1.0.zip`](dist/dgx-spark-toolkit-v1.1.0.zip) (with SHA-256 verification in [`dist/dgx-spark-toolkit-v1.1.0.zip.sha256`](dist/dgx-spark-toolkit-v1.1.0.zip.sha256)), or clone this repository.
 
 ```text
 dgx-spark-toolkit/
 ├── README.md                          # Full documentation & screenshots
 ├── LICENSE                            # MIT License
 ├── config/
-│   └── cluster.env.example            # Optional cluster hostnames, DAC IPs & SSH config
+│   └── cluster.env.example            # Cluster hostnames, DAC IPs, custom ports & SSH config
 ├── telemetry/                         # Flagship Telemetry & Control Deck
-│   ├── spark-telemetry.py             # Cross-engine CLI + PyQt5 GUI + PDF exporter + Learn mode
+│   ├── spark-telemetry.py             # Interactive SSH TUI + PyQt5 GUI + PDF exporter + Learn mode
 │   ├── node-mem-agent.py              # Lightweight read-only peer node memory/GPU HTTP reporter
 │   ├── install-telemetry.sh           # Universal installer (CLI, GUI icon, .desktop, --peer sync)
 │   ├── assets/                        # Scalable SVG app icon & .desktop template
 │   └── systemd/                       # spark-node-mem.service user unit
 ├── gateway/                           # Multi-Model On-Demand Gateway & CLI Switcher
-│   ├── spark-gateway.py               # OpenAI-compatible lifecycle proxy + in-RAM request tracer
-│   ├── spark-switch                   # Operator CLI (status, use, unload, idle, models, reload)
-│   ├── models.example.json            # Template registry for vLLM & WarpGrid models
-│   ├── install-gateway.sh             # Installs spark-gateway & spark-switch + systemd unit
-│   ├── test-gateway.py                # 10-test offline fake-worker acceptance suite
+│   ├── spark-gateway.py               # OpenAI + Anthropic lifecycle proxy + loop guard + in-RAM tracer
+│   ├── spark-switch                   # Operator CLI (status, use, unload, idle, enable/disable, reload, test)
+│   ├── models.example.json            # Disabled template registry (external, command, vLLM, WarpGrid)
+│   ├── install-gateway.sh             # Installs spark-gateway & spark-switch + 0600 key + systemd unit
+│   ├── test-gateway.py                # 14-test offline fake-worker acceptance suite
 │   └── systemd/                       # spark-gateway.service user unit
 ├── cluster/                           # Dual-Node RoCE & Engine Controllers
 │   ├── optimize-cluster.sh            # Single-cable Socket-Direct Dual-Rail RDMA (MTU 9000) setup
@@ -150,46 +212,8 @@ dgx-spark-toolkit/
 ├── docs/screenshots/                  # Synthetic showcase screenshots
 └── scripts/                           # Repo maintenance & audit utilities
     ├── render-showcase.py             # Reproduces all 5 synthetic screenshots offscreen
-    ├── build-release-zip.sh           # Rebuilds dist/dgx-spark-toolkit-v1.0.0.zip + .sha256
+    ├── build-release-zip.sh           # Rebuilds dist/dgx-spark-toolkit-v1.1.0.zip + .sha256
     └── pii-audit.sh                   # Automated zero-PII & secret scanner for repo & ZIP
-```
-
-### Tool-by-Tool Summary
-
-| Component | Tool | Scope | What It Does | Quickstart |
-| --- | --- | --- | --- | --- |
-| **Telemetry** | `telemetry/spark-telemetry.py` | 1x or 2x nodes | Live CLI & PyQt5 GUI for tok/s, MTP/DSpark, KV cache, Dual-Rail RoCE, combined RAM/GPU, `? Learn` overlays, Request Inspector & multi-page PDF export | `bash telemetry/install-telemetry.sh && spark-telemetry --gui` |
-| **Telemetry** | `telemetry/node-mem-agent.py` | Node 2 | Zero-dependency Python HTTP reporter on the private DAC IP (`:4001/mem`) for combined 2-node RAM + GPU MHz/°C/W without SSH polling | Installed automatically via `install-telemetry.sh --peer` |
-| **Gateway** | `gateway/spark-gateway.py` | Node 1 | OpenAI-compatible (`/v1/chat/completions`, `/v1/responses`, `/v1/models`) on-demand model switcher with coalesced cold starts, lease locking, idle auto-unload, `/metrics` passthrough & in-RAM tracing | `bash gateway/install-gateway.sh` |
-| **Gateway** | `gateway/spark-switch` | Node 1 | Operator CLI to inspect status, switch/unload models cleanly, and arm/pause the idle timer | `spark-switch status` / `spark-switch use <model>` |
-| **Cluster** | `cluster/optimize-cluster.sh` | Node 1 + 2 | Enables both ConnectX-7 Socket-Direct PCIe rails at `MTU 9000` over a single 200GbE QSFP112 DAC cable (with clean `rollback-dac`) | `sudo bash cluster/optimize-cluster.sh configure-dac --role node1` |
-| **Cluster** | `cluster/dual-vllm.sh` | Node 1 + 2 | Launches TP=2 vLLM Docker across both Sparks with `VLLM_HOST_IP` DAC pinning, FP8 KV cache, MTP speculation, read-only API key mount & log retention | `bash cluster/dual-vllm.sh pull && bash cluster/dual-vllm.sh start` |
-| **Cluster** | `cluster/warpgrid-model.sh` | 1x or 2x nodes | Managed systemd-run launcher for TP=1 and TP=2 WarpGrid EXL3 recipes with loopback-only auth | `bash cluster/warpgrid-model.sh start <model-id>` |
-| **Diagnostics** | `diagnostics/spark-gpu-check` | 1x or 2x nodes | Verifies GB10 boost clocks (`>2200 MHz`) and detects sustained thermal/power throttling passively or via a 5-second FP32 SGEMM `--test` | `python3 diagnostics/spark-gpu-check --test` |
-| **Diagnostics** | `diagnostics/bench-perf.py` | Any OpenAI URL | Runs a deterministic 1-cold + 3-warm streaming benchmark reporting TTFT, completion usage, and median warm `tok/s` | `python3 diagnostics/bench-perf.py --url http://127.0.0.1:4000` |
-| **Diagnostics** | `diagnostics/lan-backup.sh` | Node 1 | Stops Open WebUI cleanly, creates an AES-256-CBC (`PBKDF2`, 600k iterations) encrypted backup of SQLite + config, restarts service, and verifies decryptability | `sudo bash diagnostics/lan-backup.sh backup` |
-| **Diagnostics** | `diagnostics/verify-lan.py` | Node 1 | Audits strict TLS, port-binding isolation (`127.0.0.1` vs LAN `:443`), signup lockdown, RBAC cross-user isolation, and stream cancellation | `python3 diagnostics/verify-lan.py --url https://chat.local --ca root.crt --public-checks` |
-
----
-
-## Quick Start (Unzip or Clone)
-
-```bash
-# Option A — Download & extract the release ZIP
-unzip dgx-spark-toolkit-v1.0.0.zip
-cd dgx-spark-toolkit
-
-# Option B — Clone via Git
-git clone https://github.com/InterconnectedSystems/dgx-spark-toolkit.git
-cd dgx-spark-toolkit
-
-# Optional: configure your cluster hostnames, DAC IPs & peer SSH key
-mkdir -p ~/.config/dgx-spark-toolkit
-cp config/cluster.env.example ~/.config/dgx-spark-toolkit/cluster.env
-
-# Install the Telemetry GUI, CLI, SVG icon & Desktop shortcut
-bash telemetry/install-telemetry.sh
-spark-telemetry --gui
 ```
 
 ---
@@ -199,16 +223,21 @@ spark-telemetry --gui
 All unit tests run offline (no GPUs required):
 
 ```bash
-python3 gateway/test-gateway.py       # 10/10 fake-worker gateway & live-trace acceptance tests
+python3 gateway/test-gateway.py       # 14/14 fake-worker gateway, symlink & custom-port tests
 python3 diagnostics/test-gpu-check.py # GB10 clock & throttle band regression tests
 bash scripts/pii-audit.sh             # Scans repo and release ZIP for secrets/PII
+```
+
+To cleanly uninstall telemetry launchers and desktop icons:
+```bash
+bash telemetry/install-telemetry.sh --uninstall
 ```
 
 ---
 
 ## Privacy & Security Posture
 
-- **Loopback-by-default:** Inference backends (`:8000`) and `spark-gateway` (`:4000`) bind strictly to `127.0.0.1`. Inter-node traffic stays on your private point-to-point DAC subnet.
+- **Loopback-by-default:** Inference backends and `spark-gateway` bind strictly to `127.0.0.1`. Inter-node traffic stays on your private point-to-point DAC subnet.
 - **In-RAM-only request tracing:** Full prompts, reasoning traces, and tool arguments captured by `spark-gateway` live in a bounded in-memory ring buffer and are never persisted to disk unless you explicitly click **PDF**.
 - **Zero phone-home:** No external analytics, telemetry endpoints, or cloud dependencies.
 

@@ -527,7 +527,78 @@ def main():
             assert "from=Model-A-Backend" in tr["output_text"]
             print("PASS 10: Live in-flight streaming trace + full /spark/trace/<req_id> verified")
 
-            print("PASS all fake-worker gateway acceptance tests (10/10).")
+            # 11. Symlink path resolution check for spark-gateway.py & spark-switch
+            link_bin = os.path.join(tmp, "fake-bin")
+            os.makedirs(link_bin, exist_ok=True)
+            sw_link = os.path.join(link_bin, "spark-switch")
+            os.symlink(os.path.join(TOOLS_DIR, "spark-switch"), sw_link)
+            import subprocess
+            proc = subprocess.run(
+                ["python3", sw_link, "--gateway-url", base, "status"],
+                env={**os.environ, "SPARK_KEY_PATH": key_file, "SPARK_MODELS_FILE": reg_file},
+                capture_output=True, text=True, timeout=10,
+            )
+            assert proc.returncode == 0 and "Model-A" in proc.stdout, f"Symlink spark-switch failed: {proc.returncode} {proc.stdout} {proc.stderr}"
+            # Also verify default registry discovery via symlink without SPARK_MODELS_FILE
+            gw_real_guide = os.path.dirname(os.path.dirname(os.path.realpath(os.path.join(TOOLS_DIR, "spark-gateway.py"))))
+            assert gw.GUIDE_DIR == gw_real_guide, f"GUIDE_DIR mismatch: {gw.GUIDE_DIR} != {gw_real_guide}"
+            print("PASS 11: Symlink invocation resolves repo realpath cleanly")
+
+            # 12. SystemBackendController pre-flight model_dir validation & external runtime on custom port
+            real_ctrl = gw.SystemBackendController(gw.GUIDE_DIR, key_file)
+            missing_err = ""
+            try:
+                real_ctrl.start_and_wait({
+                    "id": "Missing-Weights",
+                    "backend_model_id": "Missing-Weights",
+                    "runtime": "command",
+                    "start_cmd": ["true"],
+                    "port": free_port(),
+                    "model_dir": os.path.join(tmp, "does-not-exist-weights"),
+                })
+            except RuntimeError as exc:
+                missing_err = str(exc)
+            assert "Model directory not found" in missing_err, f"Expected pre-flight model_dir error, got: {missing_err!r}"
+
+            # External runtime against running FakeBackendHandler on custom backend_port
+            with bstate.lock:
+                bstate.loaded_model = "Ext-Custom-Model"
+            ext_model = {
+                "id": "Ext-Custom-Model",
+                "backend_model_id": "Ext-Custom-Model",
+                "runtime": "external",
+                "host": "127.0.0.1",
+                "port": backend_port,
+                "no_auth": False,
+            }
+            real_ctrl.start_and_wait(ext_model)
+            real_ctrl.stop(ext_model)  # Must be a clean no-op
+            with bstate.lock:
+                assert bstate.loaded_model == "Ext-Custom-Model"
+            print("PASS 12: Pre-flight model_dir guard + external runtime on custom port verified")
+
+            # 13. /spark/status exposes active_backend_url and model ports for custom-port discovery
+            code, _, st_raw = http_req(base + "/spark/status", key=test_key)
+            assert code == 200
+            st_json = json.loads(st_raw)
+            assert st_json.get("active_backend_url") == f"http://127.0.0.1:{backend_port}", f"Bad active_backend_url: {st_json}"
+            assert all(m.get("port") == backend_port for m in st_json.get("models", [])), f"Missing port in models: {st_json}"
+            print("PASS 13: /spark/status exposes active_backend_url and per-model ports")
+
+            # 14. Repetition loop detector + Anthropic /v1/messages gate (501 when not enabled)
+            loop_sample = ("This is a repeated stuck output line 12345.\n") * 7
+            assert gw._detect_repetition_loop(loop_sample) is True
+            assert gw._detect_repetition_loop("def foo(x):\n    return x + 1\n" * 2) is False
+            code, _, _ = http_req(
+                base + "/v1/messages",
+                "POST",
+                {"model": "Model-A", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]},
+                key=test_key,
+            )
+            assert code == 501, f"Expected 501 for /v1/messages when not enabled, got {code}"
+            print("PASS 14: Repetition loop guard + Anthropic /v1/messages capability gate verified")
+
+            print("PASS all fake-worker gateway acceptance tests (14/14).")
         finally:
             mgr.shutdown()
             gsrv.shutdown()

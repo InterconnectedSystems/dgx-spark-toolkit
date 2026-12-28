@@ -7,7 +7,13 @@
 #   sudo bash cluster/optimize-cluster.sh rollback-dac --role node1
 set -euo pipefail
 
-ENV_FILE="${HOME}/.config/dgx-spark-toolkit/cluster.env"
+# Resolve invoking user's home even when run under sudo so cluster.env is found
+USER_HOME="${HOME}"
+if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+    _SUDO_HOME="$(getent passwd "${SUDO_USER}" 2>/dev/null | cut -d: -f6 || true)"
+    [[ -n "${_SUDO_HOME}" ]] && USER_HOME="${_SUDO_HOME}"
+fi
+ENV_FILE="${SPARK_CLUSTER_ENV:-${USER_HOME}/.config/dgx-spark-toolkit/cluster.env}"
 [[ -f "${ENV_FILE}" ]] && source "${ENV_FILE}" || true
 
 HOST_SHORT="$(hostname -s)"
@@ -17,6 +23,7 @@ N1_IP1="${SPARK_NODE1_DAC_IP:-10.77.0.1}"
 N2_IP1="${SPARK_NODE2_DAC_IP:-10.77.0.2}"
 N1_IP2="${SPARK_NODE1_DAC_IP2:-10.77.1.1}"
 N2_IP2="${SPARK_NODE2_DAC_IP2:-10.77.1.2}"
+RAIL2_SUBNET="$(python3 -c 'import ipaddress, sys; print(ipaddress.ip_interface(sys.argv[1] + "/30").network)' "${N1_IP2}" 2>/dev/null || echo "${N1_IP2%.*}.0/30")"
 
 ACTION="${1:-}"
 ROLE=""
@@ -68,10 +75,10 @@ configure_dac() {
     require_root
     echo "=== Configuring Dual-Rail Socket-Direct DAC (MTU 9000) on ${HOST_SHORT} ==="
 
-    # Rail 0: enp1s0f0np0 (spark-dac) -> MTU 9000
+    # Rail 0: ${ETH_IF0} (spark-dac) -> MTU 9000
     if nmcli -g NAME connection show | grep -qx 'spark-dac'; then
         nmcli connection modify spark-dac \
-            connection.interface-name enp1s0f0np0 \
+            connection.interface-name "${ETH_IF0}" \
             ethernet.mtu 9000 \
             ipv4.method manual \
             ipv4.addresses "${IP1}" \
@@ -79,7 +86,7 @@ configure_dac() {
             ipv6.method disabled \
             connection.autoconnect yes
     else
-        nmcli connection add type ethernet con-name spark-dac ifname enp1s0f0np0 \
+        nmcli connection add type ethernet con-name spark-dac ifname "${ETH_IF0}" \
             ethernet.mtu 9000 \
             ipv4.method manual \
             ipv4.addresses "${IP1}" \
@@ -89,10 +96,10 @@ configure_dac() {
     fi
     nmcli connection up spark-dac
 
-    # Rail 1: enP2p1s0f0np0 (spark-dac2, 2nd PCIe function of the same DAC cable) -> MTU 9000
+    # Rail 1: ${ETH_IF1} (spark-dac2, 2nd PCIe function of the same DAC cable) -> MTU 9000
     if nmcli -g NAME connection show | grep -qx 'spark-dac2'; then
         nmcli connection modify spark-dac2 \
-            connection.interface-name enP2p1s0f0np0 \
+            connection.interface-name "${ETH_IF1}" \
             ethernet.mtu 9000 \
             ipv4.method manual \
             ipv4.addresses "${IP2}" \
@@ -100,7 +107,7 @@ configure_dac() {
             ipv6.method disabled \
             connection.autoconnect yes
     else
-        nmcli connection add type ethernet con-name spark-dac2 ifname enP2p1s0f0np0 \
+        nmcli connection add type ethernet con-name spark-dac2 ifname "${ETH_IF1}" \
             ethernet.mtu 9000 \
             ipv4.method manual \
             ipv4.addresses "${IP2}" \
@@ -110,16 +117,16 @@ configure_dac() {
     fi
     nmcli connection up spark-dac2
 
-    # Allow Rail 1 on Spark 1 UFW firewall
+    # Allow Rail 1 on Node 1 UFW firewall
     if [[ ${IS_SPARK1} -eq 1 ]] && command -v ufw >/dev/null 2>&1 && ufw status | grep -q '^Status: active'; then
-        ufw allow in on enP2p1s0f0np0 from 10.77.1.0/30 comment 'Spark 2 peer DAC rail 2'
+        ufw allow in on "${ETH_IF1}" from "${RAIL2_SUBNET}" comment 'Spark peer DAC rail 2'
     fi
 
     echo "--- Verified interfaces & RDMA GIDs on ${HOST_SHORT} ---"
-    ip -br -4 addr show enp1s0f0np0
-    ip -br -4 addr show enP2p1s0f0np0
-    ip -o link show enp1s0f0np0 | awk '{print $2, $4, $5}'
-    ip -o link show enP2p1s0f0np0 | awk '{print $2, $4, $5}'
+    ip -br -4 addr show "${ETH_IF0}"
+    ip -br -4 addr show "${ETH_IF1}"
+    ip -o link show "${ETH_IF0}" | awk '{print $2, $4, $5}'
+    ip -o link show "${ETH_IF1}" | awk '{print $2, $4, $5}'
     rdma link show | grep -E 'rocep1s0f0|roceP2p1s0f0' || true
     for dev in rocep1s0f0 roceP2p1s0f0; do
         echo "RoCEv2 IPv4 GIDs for ${dev}:"
@@ -148,10 +155,10 @@ rollback_dac() {
         nmcli connection up spark-dac
     fi
     if [[ ${IS_SPARK1} -eq 1 ]] && command -v ufw >/dev/null 2>&1; then
-        ufw delete allow in on enP2p1s0f0np0 from 10.77.1.0/30 2>/dev/null || true
+        ufw delete allow in on "${ETH_IF1}" from "${RAIL2_SUBNET}" 2>/dev/null || true
     fi
-    ip -br -4 addr show enp1s0f0np0
-    ip -br -4 addr show enP2p1s0f0np0
+    ip -br -4 addr show "${ETH_IF0}"
+    ip -br -4 addr show "${ETH_IF1}"
     echo "Reverted ${HOST_SHORT} to single-rail MTU 1500."
 }
 
