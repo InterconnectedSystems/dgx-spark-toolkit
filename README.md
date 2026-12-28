@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-76b900.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-38bdf8.svg)](https://www.python.org/)
-[![Release ZIP](https://img.shields.io/badge/Release-v1.1.0%20ZIP-a855f7.svg)](dist/dgx-spark-toolkit-v1.1.0.zip)
+[![Release ZIP](https://img.shields.io/badge/Release-v1.1.1%20ZIP-a855f7.svg)](https://github.com/InterconnectedSystems/dgx-spark-toolkit/releases/latest)
 
 ![DGX Spark Cluster Telemetry & Control Deck — Desktop GUI](docs/screenshots/dashboard-overview.png)
 *Desktop GUI (`spark-telemetry --gui`) — dark-obsidian PyQt5 dashboard with real-time graphs, `? Learn` mode, Request Inspector, and PDF export.*
@@ -18,11 +18,21 @@
   </a>
 </p>
 
+### Quick Install
+
+```bash
+unzip dgx-spark-toolkit-v1.1.1.zip && cd dgx-spark-toolkit
+bash install.sh                                         # Guided all-in-one install (telemetry, gateway, diagnostics)
+# Non-interactive single-node:  bash install.sh --yes
+# Dual-node cluster (+ peer):   bash install.sh --peer user@10.77.0.2
+```
+
 ---
 
-## What's New in `v1.1.0`
+## What's New in `v1.1.1`
 
-- **Enhanced Interactive SSH TUI (`spark-telemetry`):** Designed for monitoring over SSH alongside coding sessions (`tmux` / Windows Terminal / macOS Terminal). Includes rolling throughput/GPU/RDMA sparklines, color-coded KV & unified RAM bars, live `▶ IN-FLIGHT` phase banner, an interactive **Request Inspector** (`↑/↓` + `Enter`), a built-in **`m` `spark-switch` Model Manager overlay** (switch or unload models without leaving telemetry), plus `--compact` and `--ascii` modes. The `aarch64` **PyQt5 Desktop GUI (`--gui`) remains unchanged**.
+- **One-Command All-in-One Installer (`install.sh`):** Included right at the root of the release ZIP and repo. Installs Python dependencies (`python3-rich`, `python3-pyqt5`), bootstraps `~/.config/dgx-spark-toolkit/cluster.env` (without overwriting existing config), installs Telemetry + desktop icon (+ optional `--peer` sync), installs `spark-gateway` & `spark-switch` with a `0600` API key, and links `spark-gpu-check`, `spark-bench-perf`, and `spark-verify-lan` into `~/.local/bin` — plus clean `--uninstall` and `--dry-run`.
+- **Enhanced Interactive SSH TUI (`spark-telemetry`):** Designed for monitoring over SSH alongside coding sessions (`tmux` / Windows Terminal / macOS Terminal). Includes rolling throughput/GPU/RDMA sparklines, color-coded KV & unified RAM bars, live `▶ IN-FLIGHT` phase banner, an interactive **Request Inspector** (`↑/↓` + `Enter`), a built-in **`m` `spark-switch` Model Manager overlay** (switch or unload models without leaving telemetry), plus `--compact` and `--ascii` modes (with fixed Rich footer keybind rendering). The `aarch64` **PyQt5 Desktop GUI (`--gui`) remains unchanged**.
 - **New Engine Support:** Native Prometheus parsers and telemetry for **PlusTen / Mistral-5-Flash (`m5f_*` MTP + Copy Draft)**, **ds41-fast (`ds41_*` SAM + VMM KV)**, and **TensorFold (`tensorfold:*`)**, alongside **vLLM**, **WarpGrid**, **llama.cpp**, **SGLang**, and **Ollama / Generic OpenAI**.
 - **Custom Models & Custom Ports Out of the Box:**
   - `spark-gateway` now supports `"runtime": "external"` (proxy any already-running local OpenAI server on any port without lifecycle stop/start) and `"runtime": "command"` (custom `start_cmd` / `stop_cmd` on any port), plus pre-flight `model_dir` validation, Anthropic `/v1/messages` passthrough, and Responses API repetition-loop recovery.
@@ -129,48 +139,39 @@ Clicking **`PDF`** in the header freezes both the dashboard layout and every ful
 
 ```bash
 # Option A — Download & extract the release ZIP
-unzip dgx-spark-toolkit-v1.1.0.zip
-cd dgx-spark-toolkit
+unzip dgx-spark-toolkit-v1.1.1.zip && cd dgx-spark-toolkit
 
 # Option B — Clone via Git
-git clone https://github.com/InterconnectedSystems/dgx-spark-toolkit.git
-cd dgx-spark-toolkit
+git clone https://github.com/InterconnectedSystems/dgx-spark-toolkit.git && cd dgx-spark-toolkit
 
-# 1. Install optional Python packages (Rich for SSH TUI, PyQt5 for Desktop GUI)
-sudo apt-get update && sudo apt-get install -y python3-rich python3-pyqt5
+# Run the unified installer (installs Python deps, cluster.env, telemetry, gateway & diagnostics)
+bash install.sh                                         # Interactive guided setup
+bash install.sh --yes                                   # Non-interactive single-node setup
+bash install.sh --peer user@10.77.0.2                   # Dual-node cluster (+ peer telemetry & node-mem agent)
+bash install.sh --gateway-port 4100 --enable-gateway    # Custom gateway port + start systemd user service
 
-# 2. Optional: configure hostnames, custom ports, or single-node mode
-mkdir -p ~/.config/dgx-spark-toolkit
-cp config/cluster.env.example ~/.config/dgx-spark-toolkit/cluster.env
-# For a single DGX Spark, set PEER_MEM_URL="none" in cluster.env to skip peer probing.
-
-# 3. Install Telemetry (CLI + SSH TUI + Desktop GUI icon)
-bash telemetry/install-telemetry.sh
-
-# Optional (2-Spark cluster): also install on Node 2 + enable its DAC memory/GPU agent
-bash telemetry/install-telemetry.sh --peer user@10.77.0.2 --ssh-key ~/.ssh/id_ed25519_spark_peer
-
-# 4. Launch telemetry immediately (auto-detects running vLLM, Ollama, llama.cpp, SGLang, etc.)
+# Launch immediately (auto-detects running vLLM, Ollama, llama.cpp, SGLang, PlusTen, ds41-fast, TensorFold)
 export PATH="$HOME/.local/bin:$PATH"
 spark-telemetry          # Interactive SSH TUI
 spark-telemetry --gui    # Desktop GUI (on local display / VNC)
+spark-gpu-check          # Verify GB10 clocks & thermals
 ```
 
-### Installing the Multi-Model Gateway (`spark-gateway` & `spark-switch`)
+### Enabling the Gateway & Individual Component Installers (Optional)
+
+`bash install.sh` already installs `spark-gateway`, `spark-switch`, a `0600` API key, `gateway/models.json`, and `spark-gateway.service`. To enable the gateway after editing `gateway/models.json`:
 
 ```bash
-# Generates a 0600 API key automatically if missing, creates gateway/models.json, and installs the systemd user unit
-bash gateway/install-gateway.sh
-
-# Edit gateway/models.json to enable your downloaded models or already-running servers, then start:
 systemctl --user enable --now spark-gateway.service
-
-# Optional: keep user services alive after closing SSH sessions
-sudo loginctl enable-linger "$USER"
-
-# Verify gateway & list models
+sudo loginctl enable-linger "$USER"   # Keep user services alive after SSH logout
 spark-switch status
 spark-switch test
+```
+
+You can also install individual components standalone if you prefer:
+```bash
+bash telemetry/install-telemetry.sh [--peer user@10.77.0.2 --ssh-key ~/.ssh/id_ed25519_spark_peer]
+bash gateway/install-gateway.sh
 ```
 
 ---
@@ -188,12 +189,13 @@ You do **not** need our specific model list or default ports (`:4000`, `:8000`) 
 
 ## Archive Layout & Tool Summary
 
-Download the ready-to-use release archive directly from [`dist/dgx-spark-toolkit-v1.1.0.zip`](dist/dgx-spark-toolkit-v1.1.0.zip) (with SHA-256 verification in [`dist/dgx-spark-toolkit-v1.1.0.zip.sha256`](dist/dgx-spark-toolkit-v1.1.0.zip.sha256)), or clone this repository.
+Download the ready-to-use release archive from the [Latest GitHub Release](https://github.com/InterconnectedSystems/dgx-spark-toolkit/releases/latest) or [`dist/dgx-spark-toolkit-v1.1.1.zip`](dist/dgx-spark-toolkit-v1.1.1.zip) (with SHA-256 verification in [`dist/dgx-spark-toolkit-v1.1.1.zip.sha256`](dist/dgx-spark-toolkit-v1.1.1.zip.sha256)), or clone this repository.
 
 ```text
 dgx-spark-toolkit/
 ├── README.md                          # Full documentation & screenshots
 ├── LICENSE                            # MIT License
+├── install.sh                         # One-command all-in-one installer & --uninstall
 ├── config/
 │   └── cluster.env.example            # Cluster hostnames, DAC IPs, custom ports & SSH config
 ├── telemetry/                         # Flagship Telemetry & Control Deck
@@ -222,7 +224,8 @@ dgx-spark-toolkit/
 ├── docs/screenshots/                  # Synthetic showcase screenshots
 └── scripts/                           # Repo maintenance & audit utilities
     ├── render-showcase.py             # Reproduces all 6 synthetic screenshots offscreen
-    ├── build-release-zip.sh           # Rebuilds dist/dgx-spark-toolkit-v1.1.0.zip + .sha256
+    ├── build-release-zip.sh           # Rebuilds dist/dgx-spark-toolkit-v1.1.1.zip + .sha256
+    ├── test-install.sh                # Isolated offline verification suite for install.sh
     └── pii-audit.sh                   # Automated zero-PII & secret scanner for repo & ZIP
 ```
 
@@ -233,14 +236,15 @@ dgx-spark-toolkit/
 All unit tests run offline (no GPUs required):
 
 ```bash
+bash scripts/test-install.sh          # Isolated install.sh + --uninstall verification
 python3 gateway/test-gateway.py       # 14/14 fake-worker gateway, symlink & custom-port tests
 python3 diagnostics/test-gpu-check.py # GB10 clock & throttle band regression tests
 bash scripts/pii-audit.sh             # Scans repo and release ZIP for secrets/PII
 ```
 
-To cleanly uninstall telemetry launchers and desktop icons:
+To cleanly uninstall all launchers, desktop icons, and systemd user units:
 ```bash
-bash telemetry/install-telemetry.sh --uninstall
+bash install.sh --uninstall
 ```
 
 ---

@@ -44,7 +44,7 @@ for rc in "${HOME}/.bashrc" "${HOME}/.zshrc" "${HOME}/.profile"; do
 done
 
 if command -v systemctl >/dev/null 2>&1; then
-    systemctl --user daemon-reload
+    systemctl --user daemon-reload 2>/dev/null || true
     echo "To start gateway: systemctl --user enable --now spark-gateway.service"
 fi
 

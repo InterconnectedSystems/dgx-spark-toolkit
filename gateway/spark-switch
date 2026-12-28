@@ -285,7 +285,20 @@ def main():
             GATEWAY = val.rstrip("/")
 
     cmd = args[0] if args else "status"
-    if cmd in ("status", "list", "ls"):
+    usage_txt = (
+        "Usage: spark-switch [--gateway-url URL | --port PORT] <command>\n"
+        "  status                 Show gateway state, leases, idle timer, and model catalog\n"
+        "  use <model|alias>      Switch active model on demand and wait until ready\n"
+        "  unload [--force]       Stop active model cleanly to free cluster RAM\n"
+        "  idle <minutes|off>     Set automatic idle-unload timeout (e.g. 15 or off)\n"
+        "  enable|disable <model> Show/hide a model in /v1/models without restarting\n"
+        "  reload                 Reload models.json into the running gateway\n"
+        "  test                   Run live non-disruptive gateway verification"
+    )
+    if cmd in ("-h", "--help", "help"):
+        print(usage_txt)
+        sys.exit(0)
+    elif cmd in ("status", "list", "ls"):
         cmd_status()
     elif cmd in ("use", "switch") and len(args) == 2:
         cmd_use(args[1])
@@ -302,17 +315,7 @@ def main():
     elif cmd == "test":
         cmd_test()
     else:
-        print(
-            "Usage: spark-switch [--gateway-url URL | --port PORT] <command>\n"
-            "  status                 Show gateway state, leases, idle timer, and model catalog\n"
-            "  use <model|alias>      Switch active model on demand and wait until ready\n"
-            "  unload [--force]       Stop active model cleanly to free cluster RAM\n"
-            "  idle <minutes|off>     Set automatic idle-unload timeout (e.g. 15 or off)\n"
-            "  enable|disable <model> Show/hide a model in /v1/models without restarting\n"
-            "  reload                 Reload models.json into the running gateway\n"
-            "  test                   Run live non-disruptive gateway verification",
-            file=sys.stderr,
-        )
+        print(usage_txt, file=sys.stderr)
         sys.exit(2)
 
 

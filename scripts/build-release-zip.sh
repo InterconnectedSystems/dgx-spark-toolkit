@@ -4,7 +4,7 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-v1.1.0}"
+VERSION="${1:-v1.1.1}"
 OUT_DIR="${REPO_DIR}/dist"
 ARCHIVE_NAME="dgx-spark-toolkit-${VERSION}.zip"
 ARCHIVE_PATH="${OUT_DIR}/${ARCHIVE_NAME}"
@@ -17,6 +17,7 @@ mkdir -p "${OUT_DIR}" "${STAGE_DIR}"
 cp -a \
     "${REPO_DIR}/README.md" \
     "${REPO_DIR}/LICENSE" \
+    "${REPO_DIR}/install.sh" \
     "${REPO_DIR}/config" \
     "${REPO_DIR}/telemetry" \
     "${REPO_DIR}/gateway" \
