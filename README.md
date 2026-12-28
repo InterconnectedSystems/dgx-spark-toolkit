@@ -8,6 +8,12 @@
 
 ![DGX Spark Cluster Telemetry & Control Deck](docs/screenshots/dashboard-overview.png)
 
+<p align="center">
+  <a href="https://github.com/InterconnectedSystems/dgx-spark-toolkit/releases/latest">
+    <img src="docs/assets/download-latest-zip.svg" alt="Download Latest Release (.zip)" width="400">
+  </a>
+</p>
+
 ---
 
 ## What's New in `v1.1.0`
