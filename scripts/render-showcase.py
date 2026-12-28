@@ -49,7 +49,7 @@ def make_synthetic_rows() -> list[dict]:
             "live_phase": "tool_call",
             "live_tool": "run_roce_check",
             "live_snippet": '{"rails": ["rocep1s0f0", "roceP2p1s0f0"], "mtu": 9000, "verify_jumbo": true}',
-            "prompt_topic": "Verify Dual-Rail RoCE jumbo frames and tensor-parallel throughput",
+            "prompt_topic": "Verify Dual-Rail RoCE MTU 9000 & TP=2 speeds",
             "prompt_full": "Verify both Socket-Direct RoCE rails are operating at MTU 9000 with zero errors and summarize expected dual-node throughput for FP4 inference.",
             "tool_calls": [
                 {
@@ -97,6 +97,7 @@ def make_synthetic_rows() -> list[dict]:
             "params": {"temperature": 0.2, "max_tokens": 4096, "stream": True},
             "reasoning_chars": 410,
             "output_chars": 1520,
+            "prompt_topic": "Explain FP8 KV cache + MTP k=5 on 2x GB10",
             "prompt_full": "Explain why FP8 KV caching plus MTP k=5 speculative decoding yields both 750K context and 55+ tok/s on two GB10 nodes.",
             "tool_calls": [],
             "available_tools": ["run_roce_check", "inspect_kv_cache", "bench_tokens", "read_config", "list_models", "export_report"],
@@ -129,6 +130,7 @@ def make_synthetic_rows() -> list[dict]:
             "params": {"temperature": 0.3, "stream": True},
             "reasoning_chars": 280,
             "output_chars": 0,
+            "prompt_topic": "Run 3-iter warm tok/s benchmark on active slot",
             "prompt_full": "Run a controlled 3-iteration warm throughput benchmark on the active endpoint.",
             "tool_calls": [
                 {
@@ -167,6 +169,7 @@ def make_synthetic_rows() -> list[dict]:
             "params": {"temperature": 0.2, "reasoning_effort": "medium", "stream": True},
             "reasoning_chars": 490,
             "output_chars": 1780,
+            "prompt_topic": "Generate loopback systemd unit for gateway",
             "prompt_full": "Generate a systemd user unit template for running an OpenAI-compatible gateway bound strictly to 127.0.0.1:4000.",
             "tool_calls": [],
             "available_tools": ["read_config", "list_models", "export_report", "bench_tokens"],
@@ -199,6 +202,7 @@ def make_synthetic_rows() -> list[dict]:
             "params": {"temperature": 0.5, "stream": True},
             "reasoning_chars": 210,
             "output_chars": 640,
+            "prompt_topic": "Check prefix cache hit rate & time saved",
             "prompt_full": "Check whether prefix caching is active and estimate prefill time saved this session.",
             "tool_calls": [],
             "available_tools": ["run_roce_check", "inspect_kv_cache", "bench_tokens", "read_config", "list_models", "export_report"],
@@ -230,6 +234,12 @@ def make_synthetic_snap(rows: list[dict], step: int) -> dict:
             "decode_tps": 48.6,
             "prefill_tps": 2140.0,
             "itl_ms": 20.6,
+            "ttft_p50_ms": 118.0,
+            "ttft_avg_ms": 132.0,
+            "queue_wait_ms": 0.4,
+            "pending": 0,
+            "prefix_hit_tokens": 1_840_000,
+            "prompt_tokens_total": 2_004_200,
             "spec_mean_a": 3.46,
             "spec_accept_pct": 49.4,
             "spec_pos_rates": [73.4, 57.1, 46.2, 38.8, 33.5],
@@ -270,8 +280,8 @@ def make_synthetic_snap(rows: list[dict], step: int) -> dict:
             "combined": {"total_gib": 243.4, "used_gib": 228.4, "avail_gib": 15.0, "used_pct": 93.8, "swap_used_gib": 3.5},
         },
         "rdma": [
-            {"dev": "rocep1s0f0", "active": True, "rx_mbs": round(r0 / 2, 1), "tx_mbs": round(r0 / 2, 1), "errors": 0},
-            {"dev": "roceP2p1s0f0", "active": True, "rx_mbs": round(r1 / 2, 1), "tx_mbs": round(r1 / 2, 1), "errors": 0},
+            {"dev": "rocep1s0f0", "active": True, "rate": "100 Gb/s", "rx_mbs": round(r0 / 2, 1), "tx_mbs": round(r0 / 2, 1), "errors": 0},
+            {"dev": "roceP2p1s0f0", "active": True, "rate": "100 Gb/s", "rx_mbs": round(r1 / 2, 1), "tx_mbs": round(r1 / 2, 1), "errors": 0},
         ],
         "services": {
             "spark-gateway": "active",
@@ -295,7 +305,9 @@ def make_synthetic_snap(rows: list[dict], step: int) -> dict:
             "tool_calls": 48,
         },
         "gateway": {
+            "online": True,
             "state": "loaded",
+            "active_leases": 1,
             "active_model": "GLM-5.3-Flash",
             "idle_timeout_s": 900,
             "idle_remaining_s": 842,
@@ -309,10 +321,116 @@ def make_synthetic_snap(rows: list[dict], step: int) -> dict:
     }
 
 
+def render_tui_overview(mod, rows: list[dict]) -> Path:
+    """Render synthetic Interactive SSH TUI overview PNG (docs/screenshots/tui-overview.png)."""
+    import io
+    import re
+    import shutil
+    from rich.console import Console
+    from rich.terminal_theme import TerminalTheme
+
+    state = mod.TuiState()
+    snap = None
+    for i in range(60):
+        snap = make_synthetic_snap(rows, i)
+        wg = snap["warpgrid"]
+        wg["live_tps"] = 64.1 if i == 59 else round(max(14.0, 44.0 + math.sin(i * 0.34) * 16.0 + math.cos(i * 0.17) * 6.0), 1)
+        u1 = 96.0 if i == 59 else round(max(32.0, min(99.0, 74.0 + math.sin(i * 0.31) * 20.0 + math.cos(i * 0.15) * 8.0)), 1)
+        snap["gpu"]["util_pct"] = u1
+        snap["cluster_gpu"]["s1"]["util_pct"] = u1
+        r0 = 72.0 if i == 59 else round(max(16.0, 48.0 + math.sin(i * 0.32) * 26.0 + math.cos(i * 0.13) * 10.0), 1)
+        snap["rdma"] = [
+            {"dev": "rocep1s0f0", "active": True, "rate": "100 Gb/s", "rx_mbs": round(r0 / 2, 1), "tx_mbs": round(r0 / 2, 1), "errors": 0},
+            {"dev": "roceP2p1s0f0", "active": True, "rate": "100 Gb/s", "rx_mbs": round(r0 / 2, 1), "tx_mbs": round(r0 / 2, 1), "errors": 0},
+        ]
+        state.record(snap)
+
+    width = 186
+    view = mod.build_rich_view(snap, state=state, width=width)
+    obsidian = TerminalTheme(
+        background=(10, 14, 20),
+        foreground=(226, 232, 240),
+        normal=[
+            (15, 23, 42),
+            (239, 68, 68),
+            (34, 197, 94),
+            (245, 158, 11),
+            (59, 130, 246),
+            (192, 132, 252),
+            (56, 189, 248),
+            (203, 213, 225),
+        ],
+        bright=[
+            (100, 116, 139),
+            (248, 113, 113),
+            (118, 185, 0),
+            (251, 191, 36),
+            (96, 165, 250),
+            (216, 180, 254),
+            (103, 232, 249),
+            (248, 250, 252),
+        ],
+    )
+    console = Console(file=io.StringIO(), record=True, width=width, height=44, force_terminal=True, color_system="truecolor")
+    console.print(view)
+    svg = console.export_svg(title="spark-telemetry  —  ssh user@spark-node1", theme=obsidian)
+    out_png = OUT_DIR / "tui-overview.png"
+
+    chrome = shutil.which("google-chrome") or shutil.which("chromium")
+    if chrome:
+        m = re.search(r'viewBox="0 0 ([0-9.]+) ([0-9.]+)"', svg)
+        vb_w, vb_h = (int(math.ceil(float(m.group(1)))), int(math.ceil(float(m.group(2)))))
+        with tempfile.TemporaryDirectory() as td:
+            html_path = Path(td) / "tui.html"
+            raw_png = Path(td) / "tui-raw.png"
+            html_path.write_text(
+                f'<!doctype html><html><head><meta charset="utf-8"><style>'
+                f'html,body{{margin:0;padding:0;background:#0a0e14;overflow:hidden;}}'
+                f'svg{{display:block;width:{vb_w}px;height:{vb_h}px;}}'
+                f'</style></head><body>{svg}</body></html>',
+                encoding="utf-8",
+            )
+            subprocess.check_call(
+                [
+                    chrome, "--headless=new", "--disable-gpu", "--no-sandbox",
+                    f"--window-size={vb_w},{vb_h}",
+                    "--force-device-scale-factor=1",
+                    "--hide-scrollbars",
+                    f"--screenshot={raw_png}",
+                    html_path.as_uri(),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            from PIL import Image
+            im = Image.open(raw_png)
+            target_w = 1520
+            target_h = int(round(im.height * (target_w / im.width)))
+            im.resize((target_w, target_h), Image.Resampling.LANCZOS).save(out_png, optimize=True)
+    else:
+        import gi
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import GdkPixbuf
+        with tempfile.TemporaryDirectory() as td:
+            svg_path = Path(td) / "tui.svg"
+            svg_path.write_text(svg, encoding="utf-8")
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(svg_path), 1520, -1, True)
+            pb.savev(str(out_png), "png", [], [])
+    return out_png
+
+
 def main():
     spec = importlib.util.spec_from_file_location("spark_telemetry", str(REPO_DIR / "telemetry" / "spark-telemetry.py"))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+
+    rows = make_synthetic_rows()
+    if "--tui-only" in sys.argv:
+        p = render_tui_overview(mod, rows)
+        print(f"Generated TUI screenshot: {p.name} ({p.stat().st_size:,} bytes)")
+        return
+
+    render_tui_overview(mod, rows)
 
     from PyQt5.QtCore import Qt
     from PyQt5.QtGui import QColor, QFont, QPainter, QPixmap
@@ -324,7 +442,6 @@ def main():
         def sample(self):
             return make_synthetic_snap(make_synthetic_rows(), 59)
 
-    rows = make_synthetic_rows()
     col = FakeCollector()
 
     def fake_exec(self):

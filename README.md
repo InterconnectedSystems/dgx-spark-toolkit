@@ -6,7 +6,11 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-38bdf8.svg)](https://www.python.org/)
 [![Release ZIP](https://img.shields.io/badge/Release-v1.1.0%20ZIP-a855f7.svg)](dist/dgx-spark-toolkit-v1.1.0.zip)
 
-![DGX Spark Cluster Telemetry & Control Deck](docs/screenshots/dashboard-overview.png)
+![DGX Spark Cluster Telemetry & Control Deck — Desktop GUI](docs/screenshots/dashboard-overview.png)
+*Desktop GUI (`spark-telemetry --gui`) — dark-obsidian PyQt5 dashboard with real-time graphs, `? Learn` mode, Request Inspector, and PDF export.*
+
+![DGX Spark Telemetry — Interactive SSH Terminal UI](docs/screenshots/tui-overview.png)
+*Interactive SSH TUI (`spark-telemetry`) — rolling sparklines, KV & unified RAM bars, live `▶ IN-FLIGHT` banner, Request Inspector, and built-in `m` `spark-switch` Model Manager.*
 
 <p align="center">
   <a href="https://github.com/InterconnectedSystems/dgx-spark-toolkit/releases/latest">
@@ -217,7 +221,7 @@ dgx-spark-toolkit/
 │   └── verify-lan.py                  # Strict TLS, listener-isolation, RBAC & cancel verifier
 ├── docs/screenshots/                  # Synthetic showcase screenshots
 └── scripts/                           # Repo maintenance & audit utilities
-    ├── render-showcase.py             # Reproduces all 5 synthetic screenshots offscreen
+    ├── render-showcase.py             # Reproduces all 6 synthetic screenshots offscreen
     ├── build-release-zip.sh           # Rebuilds dist/dgx-spark-toolkit-v1.1.0.zip + .sha256
     └── pii-audit.sh                   # Automated zero-PII & secret scanner for repo & ZIP
 ```

@@ -1818,8 +1818,8 @@ def _build_inspector_view(state: TuiState, width: int):
     window = lines[state.inspect_scroll : state.inspect_scroll + 20]
     body_txt = Text.from_markup("\n".join(window))
     footer = Text.from_markup(
-        f"[bold cyan][↑/↓][/] Scroll ({state.inspect_scroll + 1}-{min(len(lines), state.inspect_scroll + len(window))}/{len(lines)})   "
-        f"[bold cyan][r][/] Refresh trace   [bold cyan][Esc/b/Enter][/] Back   [bold cyan][q][/] Quit"
+        f"[bold cyan]\\[↑/↓][/] Scroll ({state.inspect_scroll + 1}-{min(len(lines), state.inspect_scroll + len(window))}/{len(lines)})   "
+        f"[bold cyan]\\[r][/] Refresh trace   [bold cyan]\\[Esc/b/Enter][/] Back   [bold cyan]\\[q][/] Quit"
     )
     return Group(
         Panel(hdr, border_style="magenta"),
@@ -1885,8 +1885,8 @@ def _build_switch_view(state: TuiState):
         items.append(Panel(Text.from_markup("[dim]No enabled models found. Edit gateway/models.json and set \"enabled\": true, then run 'spark-switch reload'.[/]"), border_style="dim"))
     items.append(Panel(tbl, title=f"[bold]Approved Cluster Models ({escape(_gateway_url())})[/]", border_style="cyan"))
     footer = Text.from_markup(
-        "[bold yellow][↑/↓][/] Select model   [bold yellow][Enter][/] Switch (non-interruptive)   "
-        "[bold yellow][u][/] Unload GPU   [bold yellow][r][/] Refresh   [bold yellow][Esc/m/b][/] Back   [bold yellow][q][/] Quit"
+        "[bold yellow]\\[↑/↓][/] Select model   [bold yellow]\\[Enter][/] Switch (non-interruptive)   "
+        "[bold yellow]\\[u][/] Unload GPU   [bold yellow]\\[r][/] Refresh   [bold yellow]\\[Esc/m/b][/] Back   [bold yellow]\\[q][/] Quit"
     )
     items.append(Panel(footer, border_style="dim"))
     return Group(*items)
@@ -2157,10 +2157,10 @@ def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140)
     if state is not None:
         cmode = "Full" if compact else "Compact"
         footer = Text.from_markup(
-            f"[bold cyan][↑/↓][/] Select  [bold cyan][Enter][/] Inspect  "
-            f"[bold yellow][m][/] Switch Model  [bold cyan][c][/] {cmode}  "
-            f"[bold cyan][p][/] {'Resume' if state.paused else 'Pause'}  "
-            f"[bold cyan][r][/] Refresh  [bold cyan][q][/] Quit"
+            f"[bold cyan]\\[↑/↓][/] Select  [bold cyan]\\[Enter][/] Inspect  "
+            f"[bold yellow]\\[m][/] Switch Model  [bold cyan]\\[c][/] {cmode}  "
+            f"[bold cyan]\\[p][/] {'Resume' if state.paused else 'Pause'}  "
+            f"[bold cyan]\\[r][/] Refresh  [bold cyan]\\[q][/] Quit"
         )
         items.append(Panel(footer, border_style="dim"))
 
