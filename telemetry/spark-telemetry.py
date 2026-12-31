@@ -2055,6 +2055,30 @@ class TuiState:
         threading.Thread(target=_worker, name="tui-spark-unload", daemon=True).start()
 
 
+def _build_key_legend(entries: list[tuple[str, str, str]], prefix: str = "Keys"):
+    """Build a markup-safe htop/btop-style key legend bar (never swallows brackets)."""
+    from rich.panel import Panel
+    from rich.text import Text
+
+    style_map = {
+        "cyan": "bold black on cyan",
+        "bright_cyan": "bold black on bright_cyan",
+        "yellow": "bold black on yellow",
+        "green": "bold black on bright_green",
+        "red": "bold white on red",
+        "dim": "bold white on grey23",
+    }
+    txt = Text()
+    if prefix:
+        txt.append(f"{prefix}: ", style="bold dim")
+    for idx, (key, label, tone) in enumerate(entries):
+        if idx > 0:
+            txt.append("  ")
+        txt.append(f" {key} ", style=style_map.get(tone, "bold black on cyan"))
+        txt.append(f" {label}", style="white")
+    return Panel(txt, border_style="cyan", padding=(0, 1))
+
+
 def _build_inspector_view(state: TuiState, width: int):
     from rich.console import Group
     from rich.markup import escape
@@ -2132,15 +2156,17 @@ def _build_inspector_view(state: TuiState, width: int):
     state.inspect_scroll = min(max(0, state.inspect_scroll), max_scroll)
     window = lines[state.inspect_scroll : state.inspect_scroll + 20]
     body_txt = Text.from_markup("\n".join(window))
-    footer = Text.from_markup(
-        f"[bold cyan]\\[↑/↓][/] Scroll ({state.inspect_scroll + 1}-{min(len(lines), state.inspect_scroll + len(window))}/{len(lines)})   "
-        f"[bold cyan]\\[r][/] Refresh trace   [bold cyan]\\[Esc/b/Enter][/] Back   [bold cyan]\\[q][/] Quit"
-    )
+    footer_panel = _build_key_legend([
+        ("↑/↓", f"Scroll ({state.inspect_scroll + 1}-{min(len(lines), state.inspect_scroll + len(window))}/{len(lines)})", "cyan"),
+        ("r", "Refresh Trace", "cyan"),
+        ("Esc / b", "Back to Dashboard", "bright_cyan"),
+        ("q", "Quit", "red"),
+    ])
     return Group(
         Panel(hdr, border_style="magenta"),
         Panel(meta, title="[bold]Metrics & Parameters[/]", border_style="cyan"),
         Panel(body_txt, title="[bold]Trace Payload[/]", border_style="blue"),
-        Panel(footer, border_style="dim"),
+        footer_panel,
     )
 
 
@@ -2199,11 +2225,14 @@ def _build_switch_view(state: TuiState):
     if not models:
         items.append(Panel(Text.from_markup("[dim]No enabled models found. Edit gateway/models.json and set \"enabled\": true, then run 'spark-switch reload'.[/]"), border_style="dim"))
     items.append(Panel(tbl, title=f"[bold]Approved Cluster Models ({escape(_gateway_url())})[/]", border_style="cyan"))
-    footer = Text.from_markup(
-        "[bold yellow]\\[↑/↓][/] Select model   [bold yellow]\\[Enter][/] Switch (non-interruptive)   "
-        "[bold yellow]\\[u][/] Unload GPU   [bold yellow]\\[r][/] Refresh   [bold yellow]\\[Esc/m/b][/] Back   [bold yellow]\\[q][/] Quit"
-    )
-    items.append(Panel(footer, border_style="dim"))
+    items.append(_build_key_legend([
+        ("↑/↓", "Select Model", "yellow"),
+        ("Enter", "Switch (Safe)", "green"),
+        ("u", "Unload GPU", "yellow"),
+        ("r", "Refresh", "cyan"),
+        ("Esc / m", "Back to Dashboard", "bright_cyan"),
+        ("q", "Quit", "red"),
+    ]))
     return Group(*items)
 
 
@@ -2388,15 +2417,23 @@ def _build_env_view(snap: dict, state: TuiState | None = None, width: int = 140)
     items.append(Panel(ntab, title="[bold]Cluster Host Stack (Driver, CUDA, OS & Fabric)[/]", border_style="blue"))
 
     if state is not None:
-        footer = Text.from_markup(
-            "[bold cyan]\\[r][/] Force Refresh   [bold cyan]\\[e / Esc / b][/] Back to Dashboard   [bold cyan]\\[q][/] Quit"
-        )
-        items.append(Panel(footer, border_style="dim"))
+        items.append(_build_key_legend([
+            ("r", "Force Refresh", "cyan"),
+            ("e / Esc", "Back to Dashboard", "bright_cyan"),
+            ("q", "Quit", "red"),
+        ]))
+    else:
+        items.append(_build_key_legend([
+            ("e", "CUDA/Stack", "bright_cyan"),
+            ("m", "Switch Model", "yellow"),
+            ("Enter", "Inspect Prompt", "cyan"),
+            ("q", "Quit", "red"),
+        ], prefix="Live TUI Keys"))
 
     return Group(*items)
 
 
-def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140):
+def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140, height: int = 45):
     from rich.console import Group
     from rich.markup import escape
     from rich.panel import Panel
@@ -2661,11 +2698,14 @@ def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140)
         panel_body = Group(net, svc_line) if rdma else svc_line
     items.append(Panel(panel_body, title="[bold]RDMA Fabric & Services[/]", border_style="blue"))
 
-    # Recent Requests table with interactive selection cursor
+    # Recent Requests table with height-aware row cap so bottom key legend never clips off-screen
     recent = snap.get("recent") or []
-    if recent:
-        if state is not None and state.req_idx >= len(recent[:8]):
-            state.req_idx = max(0, len(recent[:8]) - 1)
+    overhead = (28 if compact else 23) + (4 if (live_req or wg.get("active_slots", 0) > 0) else 0)
+    max_req_rows = max(2, min(8, height - overhead)) if state is not None else 8
+    visible_recent = recent[:max_req_rows]
+    if visible_recent:
+        if state is not None and state.req_idx >= len(visible_recent):
+            state.req_idx = max(0, len(visible_recent) - 1)
         rtab = Table(expand=True, show_header=True, header_style="bold magenta")
         if state is not None:
             rtab.add_column("", width=2)
@@ -2679,7 +2719,7 @@ def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140)
         rtab.add_column("Finish", width=10)
         if not compact:
             rtab.add_column("Preview", ratio=1, no_wrap=True)
-        for i, r in enumerate(recent[:8]):
+        for i, r in enumerate(visible_recent):
             sel = state is not None and i == state.req_idx
             tps_s = f"[bold bright_green]{r['tps']:.1f}[/]" if r["tps"] >= 25 else f"{r['tps']:.1f}"
             prompt_s = escape(str(r.get("prompt_label") or f"{r['prompt']:,} ({r['cached']:,})"))
@@ -2706,15 +2746,18 @@ def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140)
             rtab.add_row(*row)
         items.append(Panel(rtab, title="[bold]Recent Inference Requests (↑/↓ + Enter to Inspect)[/]", border_style="magenta"))
 
-    if state is not None:
-        cmode = "Full" if compact else "Compact"
-        footer = Text.from_markup(
-            f"[bold cyan]\\[↑/↓][/] Select  [bold cyan]\\[Enter][/] Inspect  "
-            f"[bold yellow]\\[m][/] Switch Model  [bold cyan]\\[e][/] Stack/CUDA  [bold cyan]\\[c][/] {cmode}  "
-            f"[bold cyan]\\[p][/] {'Resume' if state.paused else 'Pause'}  "
-            f"[bold cyan]\\[r][/] Refresh  [bold cyan]\\[q][/] Quit"
-        )
-        items.append(Panel(footer, border_style="dim"))
+    cmode = "Full" if compact else "Compact"
+    paused = bool(state.paused) if state is not None else False
+    items.append(_build_key_legend([
+        ("↑/↓", "Select Req", "cyan"),
+        ("Enter", "Inspect Prompt", "cyan"),
+        ("m", "Switch Model", "yellow"),
+        ("e", "CUDA/Stack", "bright_cyan"),
+        ("c", f"{cmode} View", "cyan"),
+        ("p", "Resume" if paused else "Pause", "yellow" if paused else "cyan"),
+        ("r", "Refresh", "cyan"),
+        ("q", "Quit", "red"),
+    ], prefix="Keys" if state is not None else "Live TUI Keys"))
 
     return Group(*items)
 
@@ -2774,7 +2817,7 @@ def run_cli(collector: TelemetryCollector, once: bool, interval: float, compact:
         snap = collector.sample()
         st = TuiState(compact=compact, ascii_mode=ascii_mode)
         st.record(snap)
-        console.print(build_rich_view(snap, state=None, width=console.size.width))
+        console.print(build_rich_view(snap, state=None, width=console.size.width, height=console.size.height))
         return
 
     state = TuiState(compact=compact, ascii_mode=ascii_mode)
@@ -2796,7 +2839,7 @@ def run_cli(collector: TelemetryCollector, once: bool, interval: float, compact:
 
     last_sample = time.monotonic()
     try:
-        with Live(build_rich_view(snap, state=state, width=console.size.width), console=console, refresh_per_second=6, screen=True) as live:
+        with Live(build_rich_view(snap, state=state, width=console.size.width, height=console.size.height), console=console, refresh_per_second=6, screen=True) as live:
             while True:
                 now = time.monotonic()
                 wait_s = min(0.15, max(0.02, interval - (now - last_sample)))
@@ -2871,7 +2914,7 @@ def run_cli(collector: TelemetryCollector, once: bool, interval: float, compact:
                     need_render = True
 
                 if need_render:
-                    live.update(build_rich_view(snap, state=state, width=console.size.width))
+                    live.update(build_rich_view(snap, state=state, width=console.size.width, height=console.size.height))
     except KeyboardInterrupt:
         pass
     finally:

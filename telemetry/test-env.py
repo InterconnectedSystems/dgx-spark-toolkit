@@ -218,7 +218,24 @@ def test_tui_env_view_and_oneliner():
         c.print(tel._build_env_view({"env": fake_env, "timestamp": "22:15:00"}, state=None, width=w))
         txt = c.export_text()
         assert "595.112.07" in txt and "ds41-fast" in txt and "TensorFold" in txt and "N1↔N2 IN SYNC" in txt
-    print("PASS 7: TUI _build_env_view (80 & 140 cols) and _format_env_oneliner")
+        for tok in ("e", "CUDA/Stack", "m", "Switch Model", "q", "Quit"):
+            assert tok in txt, f"Missing legend token {tok!r} in env view"
+
+    c_leg = Console(record=True, width=120)
+    c_leg.print(tel._build_key_legend([
+        ("↑/↓", "Select Req", "cyan"),
+        ("Enter", "Inspect Prompt", "cyan"),
+        ("m", "Switch Model", "yellow"),
+        ("e", "CUDA/Stack", "bright_cyan"),
+        ("c", "Compact View", "cyan"),
+        ("p", "Pause", "cyan"),
+        ("r", "Refresh", "cyan"),
+        ("q", "Quit", "red"),
+    ]))
+    leg_txt = c_leg.export_text()
+    for expected in ("↑/↓", "Enter", " m ", " e ", " c ", " p ", " r ", " q ", "CUDA/Stack", "Switch Model"):
+        assert expected in leg_txt, f"Missing key legend token {expected!r} in: {leg_txt!r}"
+    print("PASS 7: TUI _build_env_view (80 & 140 cols), keycap legend, and _format_env_oneliner")
 
 
 def main():
