@@ -88,7 +88,7 @@ install_local() {
              "${HOME}/.local/share/applications" \
              "${HOME}/.local/share/icons/hicolor/scalable/apps"
 
-    chmod 755 "${SCRIPT_DIR}/spark-telemetry.py" "${SCRIPT_DIR}/node-mem-agent.py"
+    chmod 755 "${SCRIPT_DIR}/spark-telemetry.py" "${SCRIPT_DIR}/spark_env.py" "${SCRIPT_DIR}/node-mem-agent.py"
     ln -sf "${SCRIPT_DIR}/spark-telemetry.py" "${HOME}/.local/bin/spark-telemetry"
     ln -sf "${SCRIPT_DIR}/node-mem-agent.py" "${HOME}/.local/bin/spark-node-mem-agent"
 
@@ -160,6 +160,7 @@ install_peer() {
         'mkdir -p ~/dgx-spark-toolkit/telemetry/assets ~/dgx-spark-toolkit/telemetry/systemd ~/.config/dgx-spark-toolkit'
     scp "${ssh_opts[@]}" \
         "${SCRIPT_DIR}/spark-telemetry.py" \
+        "${SCRIPT_DIR}/spark_env.py" \
         "${SCRIPT_DIR}/node-mem-agent.py" \
         "${SCRIPT_DIR}/install-telemetry.sh" \
         "${PEER_TARGET}:~/dgx-spark-toolkit/telemetry/"

@@ -26,7 +26,9 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 import urllib.error
+from urllib.parse import parse_qs, urlparse
 import urllib.request
 import uuid
 
@@ -69,6 +71,13 @@ def _load_cluster_env() -> None:
 _load_cluster_env()
 
 GUIDE_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+for _cand_dir in (os.path.join(GUIDE_DIR, "telemetry"), os.path.join(GUIDE_DIR, "tools")):
+    if os.path.isdir(_cand_dir) and _cand_dir not in sys.path:
+        sys.path.insert(0, _cand_dir)
+try:
+    import spark_env as _spark_env
+except Exception:
+    _spark_env = None
 _LOCAL_REG = os.path.join(GUIDE_DIR, "gateway", "models.json")
 _EXAMPLE_REG = os.path.join(GUIDE_DIR, "gateway", "models.example.json")
 DEFAULT_REGISTRY = _LOCAL_REG if os.path.exists(_LOCAL_REG) else _EXAMPLE_REG
@@ -257,7 +266,75 @@ def _read_local_disk() -> dict:
     return disk
 
 
-def _collect_cluster_mem() -> dict:
+_PEER_ENV_LOCK = threading.Lock()
+_PEER_ENV_CACHE: dict = {}
+
+
+def _fetch_peer_env(force: bool = False) -> dict | None:
+    global _PEER_MEM_BACKOFF_UNTIL
+    if not force:
+        with _PEER_ENV_LOCK:
+            if _PEER_ENV_CACHE:
+                return dict(_PEER_ENV_CACHE)
+    peer_url = os.environ.get("PEER_MEM_URL", PEER_MEM_URL).strip()
+    skip_peer = (not peer_url) or (peer_url.lower() in ("none", "off", "disabled", "false", "0"))
+    now = time.monotonic()
+    if not skip_peer and (force or now >= _PEER_MEM_BACKOFF_UNTIL):
+        url = peer_url + ("?refresh=1" if force else "")
+        try:
+            with urllib.request.urlopen(url, timeout=1.5 if force else 0.6) as r:
+                d = json.loads(r.read().decode("utf-8"))
+                env = d.get("env")
+                if isinstance(env, dict) and env:
+                    with _PEER_ENV_LOCK:
+                        _PEER_ENV_CACHE.clear()
+                        _PEER_ENV_CACHE.update(env)
+                    return dict(env)
+        except Exception:
+            if not force:
+                _PEER_MEM_BACKOFF_UNTIL = now + _PEER_MEM_BACKOFF_S
+    with _PEER_ENV_LOCK:
+        return dict(_PEER_ENV_CACHE) if _PEER_ENV_CACHE else None
+
+
+def _collect_cluster_env(mgr=None, force: bool = False, allow_image_probe: bool = False) -> dict:
+    if _spark_env is None:
+        return {
+            "collected_at": "",
+            "active_model": "",
+            "active_runtime": "",
+            "nodes": {"s1": {}, "s2": None},
+            "runtimes": [],
+            "drift": [],
+            "notes": [],
+            "summary": {},
+        }
+    models = None
+    active_model = None
+    is_idle_fn = None
+    if mgr is not None:
+        snap = mgr.snapshot_status()
+        active_model = snap.get("active_model")
+        models = list(mgr.models_by_id.values())
+        if allow_image_probe:
+            allow_image_probe = bool(snap.get("active_leases", 0) == 0 and snap.get("state") != "loading")
+            def _is_idle() -> bool:
+                cur = mgr.snapshot_status()
+                return bool(cur.get("active_leases", 0) == 0 and cur.get("state") != "loading")
+            is_idle_fn = _is_idle
+    s2_env = _fetch_peer_env(force=force)
+    return _spark_env.collect_cluster_env(
+        models=models,
+        active_model=active_model,
+        s2_env=s2_env,
+        guide_dir=Path(GUIDE_DIR),
+        force=force,
+        allow_image_probe=allow_image_probe,
+        is_idle_fn=is_idle_fn,
+    )
+
+
+def _collect_cluster_mem(mgr=None) -> dict:
     global _PEER_MEM_BACKOFF_UNTIL
     s1 = _read_local_mem()
     s2 = None
@@ -273,6 +350,11 @@ def _collect_cluster_mem() -> dict:
                 s2 = d.get("memory")
                 s2_gpu = d.get("gpu") or {}
                 s2_disk = d.get("disk") or {}
+                s2_env = d.get("env")
+                if isinstance(s2_env, dict) and s2_env:
+                    with _PEER_ENV_LOCK:
+                        _PEER_ENV_CACHE.clear()
+                        _PEER_ENV_CACHE.update(s2_env)
         except Exception:
             s2 = None
             _PEER_MEM_BACKOFF_UNTIL = now + _PEER_MEM_BACKOFF_S
@@ -283,6 +365,11 @@ def _collect_cluster_mem() -> dict:
     avail = round(sum(n["avail_gib"] for n in nodes), 2)
     st = round(sum(n["swap_total_gib"] for n in nodes), 2)
     su = round(sum(n["swap_used_gib"] for n in nodes), 2)
+    env_summary = {}
+    try:
+        env_summary = _collect_cluster_env(mgr=mgr, force=False, allow_image_probe=False).get("summary") or {}
+    except Exception:
+        env_summary = {}
     return {
         "node_count": len(nodes),
         "s1": s1,
@@ -291,6 +378,7 @@ def _collect_cluster_mem() -> dict:
         "s2_gpu": s2_gpu,
         "s1_disk": _read_local_disk(),
         "s2_disk": s2_disk,
+        "env_summary": env_summary,
         "combined": {
             "total_gib": tot,
             "used_gib": used,
@@ -1492,7 +1580,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/spark/cluster-mem":
-            self._send_json(200, _collect_cluster_mem())
+            self._send_json(200, _collect_cluster_mem(mgr=mgr))
+            return
+
+        if path == "/spark/env":
+            qs = parse_qs(urlparse(self.path).query)
+            force = (qs.get("refresh", [""])[0] in ("1", "true", "yes"))
+            self._send_json(200, _collect_cluster_env(mgr=mgr, force=force, allow_image_probe=True))
             return
 
         if path == "/spark/recent":

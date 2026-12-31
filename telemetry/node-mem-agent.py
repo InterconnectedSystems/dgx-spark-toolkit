@@ -12,6 +12,16 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
+from urllib.parse import parse_qs, urlparse
+
+_TELEM_DIR = str(Path(__file__).resolve().parent)
+if _TELEM_DIR not in sys.path:
+    sys.path.insert(0, _TELEM_DIR)
+try:
+    import spark_env as _spark_env
+except Exception:
+    _spark_env = None
 
 
 def _load_cluster_env() -> None:
@@ -121,16 +131,33 @@ def read_disk() -> dict:
         return {}
 
 
+def read_env(force: bool = False) -> dict:
+    if _spark_env is None:
+        return {}
+    try:
+        return _spark_env.collect_node_env(force=force)
+    except Exception:
+        return {}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
     def do_GET(self):
-        if self.path.split("?", 1)[0] != "/mem":
+        parsed = urlparse(self.path)
+        if parsed.path != "/mem":
             self.send_response(404)
             self.end_headers()
             return
-        payload = json.dumps({"memory": read_mem(), "gpu": read_gpu(), "disk": read_disk()}).encode("utf-8")
+        qs = parse_qs(parsed.query)
+        force = (qs.get("refresh", [""])[0] in ("1", "true", "yes"))
+        payload = json.dumps({
+            "memory": read_mem(),
+            "gpu": read_gpu(),
+            "disk": read_disk(),
+            "env": read_env(force=force),
+        }).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))

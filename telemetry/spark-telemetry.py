@@ -72,6 +72,14 @@ def _load_cluster_env() -> None:
 
 _load_cluster_env()
 
+_TELEM_DIR = str(Path(__file__).resolve().parent)
+if _TELEM_DIR not in sys.path:
+    sys.path.insert(0, _TELEM_DIR)
+try:
+    import spark_env as _spark_env
+except Exception:
+    _spark_env = None
+
 KEY_FILE = Path(os.path.expanduser(os.environ.get("SPARK_KEY_PATH", str(Path.home() / ".config/spark-local/inference.key"))))
 QUEUE_STATUS_FILE = Path.home() / ".local/state/spark-queue/status"
 _GATEWAY_URL_OVERRIDE: str | None = None
@@ -513,6 +521,53 @@ class TelemetryCollector:
         self._cached_recent: list[dict] = []
         self._cached_disk: dict = {}
         self._cached_gateway: dict = {}
+        self._cached_env: dict = {}
+        self._env_ts: float = 0.0
+        self._env_model: str = ""
+
+    def _fetch_env(self, force: bool = False) -> dict:
+        now = time.monotonic()
+        cur_model = str((self._cached_gateway or {}).get("active_model") or self._cached_model or "")
+        if (
+            not force
+            and self._cached_env
+            and (now - self._env_ts) < 60.0
+            and cur_model == self._env_model
+        ):
+            return dict(self._cached_env)
+
+        key = _read_key()
+        hdrs = {"Authorization": f"Bearer {key}"} if key else {}
+        path = "/spark/env?refresh=1" if force else "/spark/env"
+        try:
+            req = urllib.request.Request(f"{_gateway_url()}{path}", headers=hdrs)
+            with urllib.request.urlopen(req, timeout=4.0 if force else 2.0) as r:
+                data = json.loads(r.read().decode("utf-8"))
+                if isinstance(data, dict) and (data.get("nodes") or data.get("runtimes")):
+                    self._cached_env = data
+                    self._env_ts = now
+                    self._env_model = cur_model
+                    return dict(data)
+        except Exception:
+            pass
+
+        if _spark_env is not None:
+            try:
+                gw_models = (self._cached_gateway or {}).get("models") if isinstance(self._cached_gateway, dict) else None
+                data = _spark_env.collect_cluster_env(
+                    models=gw_models if gw_models else None,
+                    active_model=cur_model or None,
+                    s2_env=None,
+                    force=force,
+                    allow_image_probe=False,
+                )
+                self._cached_env = data
+                self._env_ts = now
+                self._env_model = cur_model
+                return dict(data)
+            except Exception:
+                pass
+        return dict(self._cached_env)
 
     def _candidate_urls(self) -> list[str]:
         if self.explicit_url:
@@ -1703,6 +1758,12 @@ class TelemetryCollector:
             "tool_calls": tool_calls,
         }
 
+        env_data = self._fetch_env(force=False)
+        gw_env_sum = cluster_mem.get("env_summary") if isinstance(cluster_mem, dict) else None
+        if isinstance(gw_env_sum, dict) and gw_env_sum and isinstance(env_data, dict):
+            if not env_data.get("summary"):
+                env_data["summary"] = dict(gw_env_sum)
+
         return {
             "timestamp": datetime.now().astimezone().strftime("%H:%M:%S"),
             "host": self.hostname,
@@ -1717,6 +1778,7 @@ class TelemetryCollector:
             "cluster_disk": cluster_disk,
             "services": dict(self._cached_services),
             "gateway": dict(self._cached_gateway),
+            "env": env_data,
             "queue_status": queue_status,
             "recent": list(self._cached_recent),
         }
@@ -1800,19 +1862,53 @@ def _gw_api_call(method: str, path: str, body: dict | None = None, timeout: floa
         return 0, {"error": {"message": str(exc)}}
 
 
+def _format_env_oneliner(env: dict | None, cluster_mem: dict | None = None) -> tuple[str, int]:
+    """Return (plain one-line Stack/CUDA summary, drift_count) for TUI, GUI, and PDF."""
+    summary = {}
+    if isinstance(env, dict) and isinstance(env.get("summary"), dict):
+        summary = env["summary"]
+    elif isinstance(cluster_mem, dict) and isinstance(cluster_mem.get("env_summary"), dict):
+        summary = cluster_mem["env_summary"]
+    if not summary:
+        return ("", 0)
+    parts: list[str] = []
+    drv = str(summary.get("driver") or "").strip()
+    if drv:
+        parts.append(f"Driver {drv}")
+    dc = str(summary.get("driver_cuda") or "").strip()
+    hc = str(summary.get("host_cuda") or "").strip()
+    if dc and hc:
+        parts.append(f"CUDA drv {dc} / host {hc}")
+    elif dc:
+        parts.append(f"CUDA drv {dc}")
+    elif hc:
+        parts.append(f"CUDA host {hc}")
+    act_lbl = str(summary.get("active_label") or "").strip()
+    act_ver = str(summary.get("active_engine_version") or "").strip()
+    act_cuda = str(summary.get("active_cuda") or "").strip()
+    if act_lbl:
+        eng_s = f"{act_lbl} {act_ver}".strip() if act_ver and act_ver not in act_lbl else act_lbl
+        if act_cuda:
+            eng_s += f" (CUDA {act_cuda})"
+        parts.append(f"Active: {eng_s}")
+    drift_cnt = int(summary.get("drift_count") or 0)
+    return (" · ".join(parts), drift_cnt)
+
+
 class TuiState:
-    """Holds rolling sparkline history, interactive selection, Request Inspector & spark-switch state."""
+    """Holds rolling sparkline history, interactive selection, Request Inspector, Stack & spark-switch state."""
 
     def __init__(self, compact: bool = False, ascii_mode: bool = False):
         self.compact_override: bool | None = True if compact else None
         self.ascii_mode: bool = ascii_mode
         self.paused: bool = False
-        self.mode: str = "main"  # "main" | "inspect" | "switch"
+        self.mode: str = "main"  # "main" | "inspect" | "switch" | "env"
         self.req_idx: int = 0
         self.switch_idx: int = 0
         self.inspect_scroll: int = 0
         self.inspect_trace: dict | None = None
         self.inspect_err: str = ""
+        self.env_data: dict = {}
         self.switch_models: list[dict] = []
         self.switch_meta: dict = {}
         self.switch_busy: bool = False
@@ -1862,6 +1958,24 @@ class TuiState:
         self.power_hist.append(tot_w)
         rdma_tot = sum(float(r.get("rx_mbs", 0.0)) + float(r.get("tx_mbs", 0.0)) for r in (snap.get("rdma") or []))
         self.rdma_hist.append(rdma_tot)
+
+    def refresh_env(self, collector: TelemetryCollector | None = None, force: bool = False) -> None:
+        path = "/spark/env?refresh=1" if force else "/spark/env"
+        code, data = _gw_api_call("GET", path, timeout=5.0 if force else 2.5)
+        if code == 200 and isinstance(data, dict) and (data.get("nodes") or data.get("runtimes")):
+            with self._lock:
+                self.env_data = data
+            if force:
+                self.set_banner("Refreshed cluster CUDA, driver, and runtime package versions.", "ok", ttl=5.0)
+            return
+        if collector is not None:
+            fallback = collector._fetch_env(force=force)
+            if fallback:
+                with self._lock:
+                    self.env_data = fallback
+                return
+        msg = (data.get("error") or {}).get("message") or f"HTTP {code}"
+        self.set_banner(f"Environment probe unavailable: {msg}", "warn", ttl=6.0)
 
     def refresh_switch_catalog(self) -> None:
         code, st = _gw_api_call("GET", "/spark/status", timeout=3.0)
@@ -2093,6 +2207,195 @@ def _build_switch_view(state: TuiState):
     return Group(*items)
 
 
+def _build_env_view(snap: dict, state: TuiState | None = None, width: int = 140):
+    from rich.console import Group
+    from rich.markup import escape
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.text import Text
+
+    env = (state.env_data if (state is not None and state.env_data) else None) or (snap.get("env") or {})
+    nodes = env.get("nodes") or {}
+    s1 = nodes.get("s1") or {}
+    s2 = nodes.get("s2") or {}
+    runtimes = env.get("runtimes") or []
+    drift = env.get("drift") or []
+    notes = env.get("notes") or []
+
+    sync_badge = (
+        f"[bold yellow]⚠ {len(drift)} DRIFT[/]"
+        if drift
+        else ("[bold bright_green]● N1↔N2 IN SYNC[/]" if s2 else "[cyan]● SINGLE NODE[/]")
+    )
+    ts = escape(str(env.get("collected_at") or snap.get("timestamp") or ""))
+    hdr = Text.from_markup(
+        f"[bold cyan]⚙ CLUSTER STACK, CUDA & MODEL RUNTIME VERSIONS[/]   "
+        f"{sync_badge}   [dim]Active: {escape(str(env.get('active_model') or (snap.get('warpgrid') or {}).get('model') or 'none'))} · {ts}[/]"
+    )
+
+    items = [Panel(hdr, border_style="yellow" if drift else "cyan")]
+    if state is not None:
+        bmsg, bkind = state.active_banner()
+        if bmsg:
+            bcol = {"ok": "bright_green", "warn": "yellow", "err": "red"}.get(bkind, "cyan")
+            items.append(Panel(Text.from_markup(f"[bold {bcol}]{bmsg}[/]"), border_style=bcol))
+
+    if drift or notes:
+        alert_lines = []
+        for d in drift:
+            alert_lines.append(f"[bold yellow]⚠ DRIFT ({escape(str(d.get('scope', '')))}):[/] {escape(str(d.get('message', '')))}")
+        for n in notes:
+            alert_lines.append(f"[cyan]ⓘ[/] [dim]{escape(str(n.get('message', '')))}[/]")
+        items.append(Panel(Text.from_markup("\n".join(alert_lines)), border_style="yellow" if drift else "dim"))
+
+    narrow = width < 115
+    if narrow:
+        rt_blocks = []
+        for rt in runtimes:
+            act = bool(rt.get("active"))
+            lbl = escape(str(rt.get("label") or rt.get("family") or "?"))
+            ver = escape(str(rt.get("engine_version") or ""))
+            cuda_v = escape(str(rt.get("cuda_version") or "—"))
+            cuda_note = escape(str(rt.get("cuda_note") or ""))
+            sync_v = str(rt.get("nodes_sync") or "unknown")
+            sync_s = (
+                "[green]MATCH[/]" if sync_v == "match"
+                else "[bold yellow]DRIFT[/]" if sync_v == "drift"
+                else "[dim]N1 only[/]" if sync_v == "s1_only"
+                else "[dim]—[/]"
+            )
+            m_list = [str(x) for x in (rt.get("models") or [])]
+            m_str = (f"{m_list[0]}, {m_list[1]} +{len(m_list) - 2}" if len(m_list) > 2 else ", ".join(m_list)) or "—"
+            pkgs = rt.get("packages") or {}
+            pkg_chips = [f"[cyan]{escape(str(k))}[/]={escape(str(v))}" for k, v in pkgs.items() if k not in ("Engine", "CUDA")]
+            if rt.get("packages_pending"):
+                pkg_chips.append("[dim](pip probe waits for idle)[/]")
+            pkg_str = " · ".join(pkg_chips) or "[dim]—[/]"
+            hdr_lbl = f"[bold bright_green]● {lbl}[/]" if act else f"[bold white]{lbl}[/]"
+            ver_s = f" [dim]{ver}[/]" if ver else ""
+            cn_s = f" [dim]({cuda_note})[/]" if cuda_note else ""
+            rt_blocks.append(
+                Text.from_markup(
+                    f"{hdr_lbl}{ver_s}  [bold cyan]CUDA {cuda_v}[/]{cn_s}  {sync_s}\n"
+                    f"  [dim]Models:[/] {escape(m_str)}\n"
+                    f"  [dim]Pkgs:[/]   {pkg_str}"
+                )
+            )
+        items.append(Panel(Group(*rt_blocks) if rt_blocks else Text("No runtimes detected"), title="[bold]Model Runtimes & Package Versions[/]", border_style="bright_green" if any(r.get("active") for r in runtimes) else "cyan"))
+    else:
+        rtab = Table(expand=True, show_header=True, header_style="bold cyan")
+        rtab.add_column("Runtime", ratio=1, min_width=16)
+        rtab.add_column("Models", ratio=1, min_width=18)
+        rtab.add_column("CUDA", width=13, no_wrap=True)
+        rtab.add_column("Key Model Packages", ratio=3, min_width=36)
+        rtab.add_column("N1↔N2", width=7, justify="center", no_wrap=True)
+
+        for rt in runtimes:
+            act = bool(rt.get("active"))
+            lbl = escape(str(rt.get("label") or rt.get("family") or "?"))
+            ver = escape(str(rt.get("engine_version") or ""))
+            rt_col = (
+                f"[bold bright_green]● {lbl}[/]\n[dim]{ver}[/]"
+                if act
+                else f"[bold white]{lbl}[/]\n[dim]{ver}[/]"
+            )
+            m_list = [str(x) for x in (rt.get("models") or [])]
+            m_str = (f"{m_list[0]}, {m_list[1]} +{len(m_list) - 2}" if len(m_list) > 2 else ", ".join(m_list)) or "—"
+            cuda_v = escape(str(rt.get("cuda_version") or "—"))
+            cuda_note = escape(str(rt.get("cuda_note") or ""))
+            cuda_col = f"[bold cyan]{cuda_v}[/]" + (f"\n[dim]{cuda_note}[/]" if cuda_note else "")
+
+            pkgs = rt.get("packages") or {}
+            pkg_chips = [f"[cyan]{escape(str(k))}[/]={escape(str(v))}" for k, v in pkgs.items() if k not in ("Engine", "CUDA")]
+            if rt.get("packages_pending"):
+                pkg_chips.append("[dim](pip probe waits for idle)[/]")
+            pkg_str = " · ".join(pkg_chips) or "[dim]—[/]"
+
+            sync_v = str(rt.get("nodes_sync") or "unknown")
+            sync_s = (
+                "[green]MATCH[/]" if sync_v == "match"
+                else "[bold yellow]DRIFT[/]" if sync_v == "drift"
+                else "[dim]N1 only[/]" if sync_v == "s1_only"
+                else "[dim]—[/]"
+            )
+            rtab.add_row(rt_col, escape(m_str), cuda_col, pkg_str, sync_s)
+
+        items.append(Panel(rtab, title="[bold]Model Runtimes & Package Versions[/]", border_style="bright_green" if any(r.get("active") for r in runtimes) else "cyan"))
+
+    s1_name = escape(str(s1.get("host") or "node-1"))
+    s2_name = escape(str(s2.get("host") or "node-2"))
+    ntab = Table(expand=True, show_header=True, header_style="bold blue")
+    ntab.add_column("Host Component", width=20, no_wrap=True)
+    ntab.add_column(f"Node 1 ({s1_name})" if s2 else f"Node ({s1_name})", ratio=1)
+    if s2:
+        ntab.add_column(f"Node 2 ({s2_name})", ratio=1)
+        ntab.add_column("Sync", width=7, justify="center", no_wrap=True)
+
+    rows_spec = [
+        ("GPU", "gpu_name"),
+        ("NVIDIA Driver", "driver"),
+        ("Driver Max CUDA", "driver_cuda"),
+        ("Host CUDA SDK", "host_cuda"),
+        ("nvcc / cudart", "_nvcc_cudart"),
+        ("DGX OS / Kernel", "_os_kernel"),
+        ("Docker / Toolkit", "_docker_ctk"),
+        ("RDMA (rdma-core)", "rdma_core"),
+        ("WarpGrid / NCCL", "_wg_nccl"),
+        ("Host Python", "python"),
+    ]
+
+    def _fmt_node_val(node: dict, key: str) -> str:
+        if not node:
+            return "—"
+        if key == "_nvcc_cudart":
+            nv = node.get("nvcc") or ""
+            cr = node.get("cudart") or ""
+            return " / ".join(x for x in (f"nvcc {nv}" if nv else "", f"cudart {cr}" if cr else "") if x) or "—"
+        if key == "_os_kernel":
+            dgx = node.get("dgx_os") or ""
+            kern = node.get("kernel") or ""
+            return " · ".join(x for x in (f"DGX OS {dgx}" if dgx else "", kern) if x) or "—"
+        if key == "_docker_ctk":
+            dk = node.get("docker") or ""
+            ctk = node.get("container_toolkit") or ""
+            return " / ".join(x for x in (f"Docker {dk}" if dk else "", f"ctk {ctk}" if ctk else "") if x) or "—"
+        if key == "_wg_nccl":
+            wg = node.get("warpgrid") or ""
+            nc = node.get("nccl_host") or ""
+            return " / ".join(x for x in (f"wg {wg}" if wg else "", f"NCCL {nc}" if nc else "") if x) or "—"
+        return str(node.get(key) or "—")
+
+    for label, key in rows_spec:
+        v1 = _fmt_node_val(s1, key)
+        if s2:
+            v2 = _fmt_node_val(s2, key)
+            ok = (v1 == v2) or (v1 == "—") or (v2 == "—")
+            st_s = "[green]OK[/]" if ok else "[bold yellow]DIFF[/]"
+            ntab.add_row(label, escape(v1), escape(v2), st_s)
+        else:
+            ntab.add_row(label, escape(v1))
+
+    s1_ml = s1.get("host_ml_packages") or {}
+    s2_ml = s2.get("host_ml_packages") or {}
+    if s1_ml or s2_ml:
+        v1 = ", ".join(f"{k}={v}" for k, v in sorted(s1_ml.items())) or "none"
+        if s2:
+            v2 = ", ".join(f"{k}={v}" for k, v in sorted(s2_ml.items())) or "none"
+            ntab.add_row("Host ML Packages", escape(v1), escape(v2), "[green]OK[/]" if v1 == v2 else "[bold yellow]DIFF[/]")
+        else:
+            ntab.add_row("Host ML Packages", escape(v1))
+
+    items.append(Panel(ntab, title="[bold]Cluster Host Stack (Driver, CUDA, OS & Fabric)[/]", border_style="blue"))
+
+    if state is not None:
+        footer = Text.from_markup(
+            "[bold cyan]\\[r][/] Force Refresh   [bold cyan]\\[e / Esc / b][/] Back to Dashboard   [bold cyan]\\[q][/] Quit"
+        )
+        items.append(Panel(footer, border_style="dim"))
+
+    return Group(*items)
+
+
 def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140):
     from rich.console import Group
     from rich.markup import escape
@@ -2105,6 +2408,8 @@ def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140)
             return _build_inspector_view(state, width)
         if state.mode == "switch":
             return _build_switch_view(state)
+        if state.mode == "env":
+            return _build_env_view(snap, state=state, width=width)
 
     ascii_mode = bool(state.ascii_mode) if state else False
     compact = (
@@ -2347,7 +2652,13 @@ def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140)
         elif st in ("inactive", "failed"):
             svc_pills.append(f"[dim]○ {escape(str(name))}[/]")
     svc_line = Text.from_markup(("  ".join(svc_pills) or "[dim]No tracked local units[/]") + rdma_trend)
-    panel_body = Group(net, svc_line) if rdma else svc_line
+    env_txt, env_drift = _format_env_oneliner(snap.get("env"), snap.get("cluster_memory"))
+    if env_txt:
+        drift_badge = f"  [bold yellow]⚠ {env_drift} DRIFT[/]" if env_drift > 0 else ""
+        stack_line = Text.from_markup(f"[bold cyan]Stack:[/] [dim]{escape(env_txt)}[/]{drift_badge}")
+        panel_body = Group(net, svc_line, stack_line) if rdma else Group(svc_line, stack_line)
+    else:
+        panel_body = Group(net, svc_line) if rdma else svc_line
     items.append(Panel(panel_body, title="[bold]RDMA Fabric & Services[/]", border_style="blue"))
 
     # Recent Requests table with interactive selection cursor
@@ -2399,7 +2710,7 @@ def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140)
         cmode = "Full" if compact else "Compact"
         footer = Text.from_markup(
             f"[bold cyan]\\[↑/↓][/] Select  [bold cyan]\\[Enter][/] Inspect  "
-            f"[bold yellow]\\[m][/] Switch Model  [bold cyan]\\[c][/] {cmode}  "
+            f"[bold yellow]\\[m][/] Switch Model  [bold cyan]\\[e][/] Stack/CUDA  [bold cyan]\\[c][/] {cmode}  "
             f"[bold cyan]\\[p][/] {'Resume' if state.paused else 'Pause'}  "
             f"[bold cyan]\\[r][/] Refresh  [bold cyan]\\[q][/] Quit"
         )
@@ -2437,7 +2748,7 @@ def _read_key_nonblock(fd: int, timeout: float) -> str | None:
     return b.decode("utf-8", errors="ignore")
 
 
-def run_cli(collector: TelemetryCollector, once: bool, interval: float, compact: bool = False, ascii_mode: bool = False):
+def run_cli(collector: TelemetryCollector, once: bool, interval: float, compact: bool = False, ascii_mode: bool = False, env_only: bool = False):
     try:
         from rich.console import Console
         from rich.live import Live
@@ -2448,10 +2759,15 @@ def run_cli(collector: TelemetryCollector, once: bool, interval: float, compact:
             file=sys.stderr,
         )
         snap = collector.sample()
-        print(json.dumps(snap, indent=2))
+        print(json.dumps(snap.get("env") if env_only else snap, indent=2))
         return
 
     console = Console()
+    if env_only:
+        snap = collector.sample()
+        console.print(_build_env_view(snap, state=None, width=console.size.width))
+        return
+
     if once:
         collector.sample()
         time.sleep(0.5)
@@ -2506,6 +2822,9 @@ def run_cli(collector: TelemetryCollector, once: bool, interval: float, compact:
                         elif key in ("m", "M"):
                             state.refresh_switch_catalog()
                             state.mode = "switch"
+                        elif key in ("e", "E", "v", "V"):
+                            state.refresh_env(collector=collector, force=False)
+                            state.mode = "env"
                         elif key in ("c", "C"):
                             cur_c = state.compact_override if state.compact_override is not None else (console.size.width < 114)
                             state.compact_override = not cur_c
@@ -2535,6 +2854,11 @@ def run_cli(collector: TelemetryCollector, once: bool, interval: float, compact:
                         elif key in ("r", "R"):
                             state.refresh_switch_catalog()
                         elif key in ("ESC", "m", "M", "b", "B"):
+                            state.mode = "main"
+                    elif state.mode == "env":
+                        if key in ("r", "R"):
+                            state.refresh_env(collector=collector, force=True)
+                        elif key in ("ESC", "e", "E", "v", "V", "b", "B"):
                             state.mode = "main"
 
                 now = time.monotonic()
@@ -2572,7 +2896,7 @@ def run_gui(collector: TelemetryCollector, interval: float):
         from PyQt5.QtWidgets import (
             QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout,
             QHBoxLayout, QHeaderView, QLabel, QMainWindow, QPlainTextEdit, QProgressBar,
-            QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+            QPushButton, QScrollArea, QSizePolicy, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
         )
     except ImportError as e:
         sys.exit(f"PyQt5 is required for --gui ({e}). Use CLI mode without --gui.")
@@ -3445,19 +3769,22 @@ def run_gui(collector: TelemetryCollector, interval: float):
             up_cnt = sum(1 for v in svcs.values() if v == "active")
             tot_cnt = len(svcs)
             errs = sum(int(i.get("errors", 0)) for i in rdma)
+            env_s, _ = _format_env_oneliner(snap.get("env"), snap.get("cluster_memory"))
+            env_live = f" · {env_s}" if env_s else ""
             return {
                 "title": "RoCE, Node Health & Services",
-                "tagline": "Hardware vitals, network error counter, services & SSD space",
+                "tagline": "Hardware vitals, CUDA/driver stack, network error counter & SSD space",
                 "accent": "#38bdf8",
-                "intro": "Your bottom-left hardware checklist: verifies both DAC cable rails have zero packet errors, compares Spark 1 vs Spark 2 vitals, and checks every background service.",
-                "live": f"{up_cnt}/{tot_cnt} tracked services running · RDMA hardware errors: {errs}.",
+                "intro": "Your bottom-left hardware checklist: verifies both DAC cable rails have zero packet errors, compares Node 1 vs Node 2 vitals, shows live Driver/CUDA/Engine versions, and checks every background service.",
+                "live": f"{up_cnt}/{tot_cnt} tracked services running · RDMA hardware errors: {errs}{env_live}.",
                 "items": [
                     ("rocep1s0f0 / roceP2p1s0f0", "Your two 100G RDMA rails (RX = receive, TX = transmit, err=0 means clean cable)."),
-                    ("S1 / S2 lines", "Side-by-side memory, free headroom, GPU load, temperature, and wattage per node."),
+                    ("Node 1 / Node 2 lines", "Side-by-side memory, free headroom, GPU load, temperature, and wattage per node."),
+                    ("Stack (Driver / CUDA)", "Driver max CUDA vs. host CUDA toolkit vs. active model container CUDA. Click the Stack line or top-bar Stack button to compare Node 1 vs. Node 2 and all model runtimes."),
                     ("Green / gray dots", "Live status of Open WebUI, Caddy HTTPS proxy, spark-gateway, Codex tunnel, and active model container."),
                     ("NVMe Storage", "Free SSD space for downloading/storing additional local AI models."),
                 ],
-                "healthy": "err=0 on both RDMA rails, green dots on open-webui / caddy / spark-gateway + your active engine container.",
+                "healthy": "err=0 on both RDMA rails, N1↔N2 versions in sync (0 drift), and green dots on active services.",
             }
 
         # panel_activity
@@ -4124,6 +4451,356 @@ def run_gui(collector: TelemetryCollector, interval: float):
             QApplication.clipboard().setText(self.txt_raw.toPlainText())
             self.lbl_copy_ok.setText("Copied trace JSON to clipboard!")
 
+    class EnvRefreshWorker(QThread):
+        fetched = pyqtSignal(dict)
+
+        def __init__(self, col: TelemetryCollector, force: bool = True):
+            super().__init__()
+            self._col = col
+            self._force = force
+
+        def run(self):
+            try:
+                data = self._col._fetch_env(force=self._force)
+            except Exception:
+                data = {}
+            self.fetched.emit(data if isinstance(data, dict) else {})
+
+    class StackEnvDialog(QDialog):
+        """3-tab dark obsidian inspector for Driver, CUDA, Node 1 vs Node 2 sync, and per-model package versions."""
+
+        def __init__(self, env_data: dict, col: TelemetryCollector, parent=None):
+            super().__init__(parent)
+            self._col = col
+            self._env: dict = dict(env_data or {})
+            self._refresh_worker: EnvRefreshWorker | None = None
+            self.setWindowTitle("Cluster Stack, CUDA & Model Runtime Versions")
+            self.resize(980, 660)
+            self.setStyleSheet("""
+                QDialog, QWidget { background: #0a0e14; color: #e2e8f0; font-family: 'Ubuntu', 'Sans Serif'; }
+                QFrame#Tile { background: #111822; border: 1px solid #1e293b; border-radius: 8px; }
+                QFrame#RuntimeCard { background: #111822; border: 1px solid #1e293b; border-radius: 9px; }
+                QFrame#RuntimeCardActive { background: #101c16; border: 1px solid #22543d; border-left: 4px solid #76b900; border-radius: 9px; }
+                QTabWidget::pane { border: 1px solid #1e293b; border-radius: 8px; background: #0d131c; }
+                QTabBar::tab {
+                    background: #141c28; color: #94a3b8; border: 1px solid #1e293b;
+                    padding: 6px 14px; border-top-left-radius: 6px; border-top-right-radius: 6px;
+                    font-weight: 700; font-size: 11px; margin-right: 3px;
+                }
+                QTabBar::tab:selected { background: #1a2638; color: #38bdf8; border-bottom-color: #0d131c; }
+                QPlainTextEdit {
+                    background: #0b1018; color: #e2e8f0; border: 1px solid #1e293b;
+                    border-radius: 6px; font-family: monospace; font-size: 11px; padding: 8px;
+                }
+                QTableWidget {
+                    background: #0d131c; alternate-background-color: #121a26;
+                    border: none; gridline-color: #1e293b; font-family: monospace; font-size: 11px;
+                }
+                QHeaderView::section {
+                    background: #162030; color: #94a3b8; border: none;
+                    border-bottom: 1px solid #263448; padding: 5px 8px; font-size: 11px; font-weight: 700;
+                }
+                QScrollArea { border: none; background: transparent; }
+                QPushButton {
+                    background: #172030; color: #e2e8f0; border: 1px solid #2b3b52;
+                    border-radius: 6px; padding: 5px 12px; font-weight: 600; font-size: 11px;
+                }
+                QPushButton:hover { border-color: #76b900; }
+            """)
+
+            lay = QVBoxLayout(self)
+            lay.setContentsMargins(14, 12, 14, 12)
+            lay.setSpacing(9)
+
+            top = QHBoxLayout()
+            top.setSpacing(8)
+            title = QLabel("⚙ CLUSTER STACK, CUDA & MODEL RUNTIMES")
+            title.setStyleSheet("color: #38bdf8; font-size: 14px; font-weight: 800; letter-spacing: 0.6px;")
+            self.lbl_sync = QLabel("● CHECKING")
+            self.lbl_sync.setStyleSheet("background: #1e293b; color: #94a3b8; border-radius: 6px; padding: 3px 9px; font-weight: 700; font-size: 11px;")
+            self.btn_refresh = QPushButton("Refresh")
+            self.btn_refresh.clicked.connect(self._on_refresh)
+            top.addWidget(title)
+            top.addWidget(self.lbl_sync)
+            top.addStretch(1)
+            top.addWidget(self.btn_refresh)
+            lay.addLayout(top)
+
+            self.lbl_summary_pills = QLabel("—")
+            self.lbl_summary_pills.setWordWrap(True)
+            self.lbl_summary_pills.setStyleSheet(
+                "background: #111822; border: 1px solid #1e293b; border-radius: 8px; "
+                "padding: 7px 11px; font-family: monospace; font-size: 11px; color: #cbd5e1;"
+            )
+            lay.addWidget(self.lbl_summary_pills)
+
+            self.lbl_alerts = QLabel("")
+            self.lbl_alerts.setWordWrap(True)
+            self.lbl_alerts.setVisible(False)
+            lay.addWidget(self.lbl_alerts)
+
+            self.tabs = QTabWidget()
+
+            self.rt_scroll = QScrollArea()
+            self.rt_scroll.setWidgetResizable(True)
+            self.rt_container = QWidget()
+            self.rt_layout = QVBoxLayout(self.rt_container)
+            self.rt_layout.setContentsMargins(10, 10, 10, 10)
+            self.rt_layout.setSpacing(10)
+            self.rt_scroll.setWidget(self.rt_container)
+            self.tabs.addTab(self.rt_scroll, "Model Runtimes && Packages")
+
+            t_nodes = QWidget()
+            tn_lay = QVBoxLayout(t_nodes)
+            tn_lay.setContentsMargins(10, 10, 10, 10)
+            self.tbl_nodes = QTableWidget(0, 4)
+            self.tbl_nodes.setHorizontalHeaderLabels(["Component", "Node 1", "Node 2", "Sync"])
+            self.tbl_nodes.setAlternatingRowColors(True)
+            self.tbl_nodes.verticalHeader().setVisible(False)
+            self.tbl_nodes.verticalHeader().setDefaultSectionSize(25)
+            self.tbl_nodes.setEditTriggers(QTableWidget.NoEditTriggers)
+            nhdr = self.tbl_nodes.horizontalHeader()
+            nhdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+            nhdr.setSectionResizeMode(1, QHeaderView.Stretch)
+            nhdr.setSectionResizeMode(2, QHeaderView.Stretch)
+            nhdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+            tn_lay.addWidget(self.tbl_nodes)
+            self.tabs.addTab(t_nodes, "Cluster Nodes (N1 vs N2)")
+
+            t_raw = QWidget()
+            tr_lay = QVBoxLayout(t_raw)
+            tr_lay.setContentsMargins(10, 10, 10, 10)
+            self.txt_raw = QPlainTextEdit()
+            self.txt_raw.setReadOnly(True)
+            tr_lay.addWidget(self.txt_raw)
+            self.tabs.addTab(t_raw, "Raw Env JSON")
+
+            lay.addWidget(self.tabs, stretch=1)
+
+            foot = QHBoxLayout()
+            self.lbl_meta = QLabel("")
+            self.lbl_meta.setStyleSheet("color: #64748b; font-size: 11px;")
+            btn_copy = QPushButton("Copy JSON")
+            btn_copy.clicked.connect(self._copy_json)
+            btn_close = QPushButton("Close")
+            btn_close.clicked.connect(self.accept)
+            foot.addWidget(self.lbl_meta)
+            foot.addStretch(1)
+            foot.addWidget(btn_copy)
+            foot.addWidget(btn_close)
+            lay.addLayout(foot)
+
+            self._populate(self._env)
+
+        def _on_refresh(self):
+            self.btn_refresh.setEnabled(False)
+            self.btn_refresh.setText("Refreshing…")
+            self._refresh_worker = EnvRefreshWorker(self._col, force=True)
+            self._refresh_worker.fetched.connect(self._on_refreshed)
+            self._refresh_worker.start()
+
+        def _on_refreshed(self, data: dict):
+            self.btn_refresh.setEnabled(True)
+            self.btn_refresh.setText("Refresh")
+            if data:
+                self._env = data
+                self._populate(data)
+
+        def _copy_json(self):
+            QApplication.clipboard().setText(self.txt_raw.toPlainText())
+            self.lbl_meta.setText("Copied stack JSON to clipboard!")
+
+        def _clear_layout(self, layout):
+            while layout.count():
+                item = layout.takeAt(0)
+                w = item.widget()
+                if w is not None:
+                    w.deleteLater()
+
+        def _populate(self, env: dict):
+            nodes = env.get("nodes") or {}
+            s1 = nodes.get("s1") or {}
+            s2 = nodes.get("s2") or {}
+            runtimes = env.get("runtimes") or []
+            drift = env.get("drift") or []
+            notes = env.get("notes") or []
+            summ = env.get("summary") or {}
+
+            if drift:
+                self.lbl_sync.setText(f"⚠ {len(drift)} DRIFT")
+                self.lbl_sync.setStyleSheet("background: #33270d; color: #fbbf24; border-radius: 6px; padding: 3px 9px; font-weight: 800; font-size: 11px;")
+            elif s2:
+                self.lbl_sync.setText("● N1↔N2 IN SYNC")
+                self.lbl_sync.setStyleSheet("background: #14331a; color: #76b900; border-radius: 6px; padding: 3px 9px; font-weight: 800; font-size: 11px;")
+            else:
+                self.lbl_sync.setText("● SINGLE NODE")
+                self.lbl_sync.setStyleSheet("background: #102a43; color: #38bdf8; border-radius: 6px; padding: 3px 9px; font-weight: 700; font-size: 11px;")
+
+            pills = [
+                f"<span style='color:#76b900;'><b>Driver:</b></span> {summ.get('driver') or s1.get('driver') or '—'}",
+                f"<span style='color:#00d4ff;'><b>Driver CUDA:</b></span> {summ.get('driver_cuda') or s1.get('driver_cuda') or '—'}",
+                f"<span style='color:#38bdf8;'><b>Host CUDA:</b></span> {summ.get('host_cuda') or s1.get('host_cuda') or '—'} (nvcc {summ.get('nvcc') or s1.get('nvcc') or '—'})",
+            ]
+            if summ.get("active_label"):
+                act_s = f"{summ['active_label']} {summ.get('active_engine_version', '')}".strip()
+                if summ.get("active_cuda"):
+                    act_s += f" · CUDA {summ['active_cuda']}"
+                pills.append(f"<span style='color:#c084fc;'><b>Active:</b></span> {act_s}")
+            self.lbl_summary_pills.setText(" &nbsp;&nbsp;|&nbsp;&nbsp; ".join(pills))
+
+            if drift or notes:
+                msgs = []
+                for d in drift:
+                    msgs.append(f"<span style='color:#fbbf24;'><b>⚠ DRIFT ({d.get('scope', '')}):</b> {d.get('message', '')}</span>")
+                for n in notes:
+                    msgs.append(f"<span style='color:#94a3b8;'>ⓘ {n.get('message', '')}</span>")
+                self.lbl_alerts.setText("<br>".join(msgs))
+                border = "#f59e0b" if drift else "#1e3a5f"
+                bg = "#1e160a" if drift else "#0c1724"
+                self.lbl_alerts.setStyleSheet(
+                    f"background: {bg}; border: 1px solid {border}; border-radius: 7px; padding: 6px 10px; font-size: 11px;"
+                )
+                self.lbl_alerts.setVisible(True)
+            else:
+                self.lbl_alerts.setVisible(False)
+
+            self._clear_layout(self.rt_layout)
+            for rt in runtimes:
+                act = bool(rt.get("active"))
+                card = QFrame()
+                card.setObjectName("RuntimeCardActive" if act else "RuntimeCard")
+                clay = QVBoxLayout(card)
+                clay.setContentsMargins(13, 10, 13, 10)
+                clay.setSpacing(6)
+
+                row_hdr = QHBoxLayout()
+                lbl_name = QLabel(f"{rt.get('label') or rt.get('family') or '?'}")
+                lbl_name.setStyleSheet(
+                    f"background: transparent; color: {'#76b900' if act else '#f8fafc'}; font-size: 13px; font-weight: 800;"
+                )
+                row_hdr.addWidget(lbl_name)
+                if rt.get("engine_version"):
+                    lbl_ev = QLabel(str(rt["engine_version"]))
+                    lbl_ev.setStyleSheet("background: #172030; color: #cbd5e1; border-radius: 5px; padding: 2px 7px; font-family: monospace; font-size: 10px; font-weight: 700;")
+                    row_hdr.addWidget(lbl_ev)
+                if act:
+                    lbl_act = QLabel("● ACTIVE")
+                    lbl_act.setStyleSheet("background: #14331a; color: #76b900; border-radius: 5px; padding: 2px 7px; font-size: 10px; font-weight: 800;")
+                    row_hdr.addWidget(lbl_act)
+                row_hdr.addStretch(1)
+                if rt.get("cuda_version"):
+                    cnote = f" ({rt['cuda_note']})" if rt.get("cuda_note") else ""
+                    lbl_c = QLabel(f"CUDA {rt['cuda_version']}{cnote}")
+                    lbl_c.setStyleSheet("background: #0e2538; color: #38bdf8; border: 1px solid #1e4b6e; border-radius: 5px; padding: 2px 8px; font-family: monospace; font-size: 10px; font-weight: 700;")
+                    row_hdr.addWidget(lbl_c)
+                sync_v = str(rt.get("nodes_sync") or "unknown")
+                if sync_v in ("match", "drift", "s1_only"):
+                    s_txt = {"match": "N1↔N2 MATCH", "drift": "⚠ N1↔N2 DRIFT", "s1_only": "N1 ONLY"}[sync_v]
+                    s_sty = {
+                        "match": "background: #14331a; color: #22c55e;",
+                        "drift": "background: #33270d; color: #fbbf24;",
+                        "s1_only": "background: #172030; color: #94a3b8;",
+                    }[sync_v]
+                    lbl_s = QLabel(s_txt)
+                    lbl_s.setStyleSheet(f"{s_sty} border-radius: 5px; padding: 2px 7px; font-size: 10px; font-weight: 700;")
+                    row_hdr.addWidget(lbl_s)
+                clay.addLayout(row_hdr)
+
+                models_str = ", ".join(rt.get("models") or []) or "—"
+                art = rt.get("artifact") or ""
+                arch = rt.get("arch") or ""
+                iid = rt.get("image_id") or ""
+                meta_bits = [f"<b>Models:</b> {models_str}"]
+                if art:
+                    id_bit = f" [{iid}]" if iid and iid != art else ""
+                    meta_bits.append(f"<b>Image/Bin:</b> {art}{id_bit}")
+                if arch:
+                    meta_bits.append(f"<b>Arch:</b> {arch}")
+                lbl_sub = QLabel(" &nbsp;·&nbsp; ".join(meta_bits))
+                lbl_sub.setWordWrap(True)
+                lbl_sub.setStyleSheet("background: transparent; color: #94a3b8; font-size: 11px;")
+                clay.addWidget(lbl_sub)
+
+                pkgs = rt.get("packages") or {}
+                pkg_items = [
+                    f"<span style='color:#38bdf8;'><b>{k}:</b></span> <span style='color:#e2e8f0;'>{v}</span>"
+                    for k, v in pkgs.items()
+                    if k not in ("Engine", "CUDA")
+                ]
+                if rt.get("packages_pending"):
+                    pkg_items.append("<span style='color:#64748b;'><i>(additional pip packages probe automatically on idle)</i></span>")
+                lbl_pkgs = QLabel(" &nbsp;&nbsp;·&nbsp;&nbsp; ".join(pkg_items) or "<span style='color:#64748b;'>No extra packages detected</span>")
+                lbl_pkgs.setWordWrap(True)
+                lbl_pkgs.setStyleSheet("background: #0b1018; border: 1px solid #1a2434; border-radius: 6px; padding: 6px 9px; font-family: monospace; font-size: 11px;")
+                clay.addWidget(lbl_pkgs)
+
+                self.rt_layout.addWidget(card)
+            self.rt_layout.addStretch(1)
+
+            s1_host = s1.get("host") or "node-1"
+            s2_host = s2.get("host") or "node-2"
+            self.tbl_nodes.setHorizontalHeaderLabels([
+                "Component",
+                f"Node 1 ({s1_host})" if s2 else f"Node ({s1_host})",
+                f"Node 2 ({s2_host})" if s2 else "Node 2 (offline)",
+                "Sync",
+            ])
+
+            node_rows: list[tuple[str, str, str]] = []
+            def _add_pair(label: str, v1: str, v2: str):
+                node_rows.append((label, v1 or "—", v2 or "—"))
+
+            _add_pair("GPU", s1.get("gpu_name", ""), s2.get("gpu_name", ""))
+            _add_pair("NVIDIA Driver", s1.get("driver", ""), s2.get("driver", ""))
+            _add_pair("Driver Max CUDA", s1.get("driver_cuda", ""), s2.get("driver_cuda", ""))
+            _add_pair("Host CUDA SDK", s1.get("host_cuda", ""), s2.get("host_cuda", ""))
+            _add_pair("nvcc / cudart", f"{s1.get('nvcc', '')} / {s1.get('cudart', '')}".strip(" /"), f"{s2.get('nvcc', '')} / {s2.get('cudart', '')}".strip(" /") if s2 else "")
+            _add_pair("DGX OS", s1.get("dgx_os", ""), s2.get("dgx_os", ""))
+            _add_pair("Kernel", s1.get("kernel", ""), s2.get("kernel", ""))
+            _add_pair("Docker Engine", s1.get("docker", ""), s2.get("docker", ""))
+            _add_pair("NVIDIA Container Toolkit", s1.get("container_toolkit", ""), s2.get("container_toolkit", ""))
+            _add_pair("RDMA (rdma-core)", s1.get("rdma_core", ""), s2.get("rdma_core", ""))
+            _add_pair("WarpGrid Binary", s1.get("warpgrid", ""), s2.get("warpgrid", ""))
+            _add_pair("Host NCCL", s1.get("nccl_host", ""), s2.get("nccl_host", ""))
+            _add_pair("Host Python", s1.get("python", ""), s2.get("python", ""))
+
+            s1_ml = s1.get("host_ml_packages") or {}
+            s2_ml = s2.get("host_ml_packages") or {}
+            if s1_ml or s2_ml:
+                _add_pair(
+                    "Host ML Packages",
+                    ", ".join(f"{k}={v}" for k, v in sorted(s1_ml.items())) or "none",
+                    (", ".join(f"{k}={v}" for k, v in sorted(s2_ml.items())) or "none") if s2 else "",
+                )
+
+            all_imgs = sorted(set((s1.get("docker_images") or {}).keys()) | set((s2.get("docker_images") or {}).keys()))
+            for img_ref in all_imgs:
+                _add_pair(
+                    f"Image: {img_ref}",
+                    (s1.get("docker_images") or {}).get(img_ref, "missing"),
+                    (s2.get("docker_images") or {}).get(img_ref, "missing") if s2 else "",
+                )
+
+            self.tbl_nodes.setRowCount(len(node_rows))
+            for r_i, (lbl, v1, v2) in enumerate(node_rows):
+                if not s2:
+                    st_txt, st_col = "—", "#64748b"
+                elif v1 == v2:
+                    st_txt, st_col = "OK", "#22c55e"
+                else:
+                    st_txt, st_col = "DIFF", "#fbbf24"
+                for c_i, val in enumerate((lbl, v1, v2, st_txt)):
+                    it = QTableWidgetItem(val)
+                    if c_i == 3:
+                        it.setTextAlignment(Qt.AlignCenter)
+                        it.setForeground(QColor(st_col))
+                    elif c_i == 0:
+                        it.setForeground(QColor("#94a3b8"))
+                    self.tbl_nodes.setItem(r_i, c_i, it)
+
+            self.txt_raw.setPlainText(json.dumps(env, indent=2))
+            self.lbl_meta.setText(f"Collected: {env.get('collected_at') or '—'}  ·  Endpoint: {_gateway_url()}/spark/env")
+
     class MainWindow(QMainWindow):
         def __init__(self, col: TelemetryCollector, sec: float):
             super().__init__()
@@ -4151,6 +4828,8 @@ def run_gui(collector: TelemetryCollector, interval: float):
                 QPushButton#BtnUnload:hover { border-color: #f87171; color: #fca5a5; }
                 QPushButton#BtnPdf { border-color: #1e4b6e; color: #38bdf8; }
                 QPushButton#BtnPdf:hover { border-color: #38bdf8; background: #12283d; color: #e0f2fe; }
+                QPushButton#BtnStack { border-color: #1e4b6e; color: #7dd3fc; }
+                QPushButton#BtnStack:hover { border-color: #38bdf8; background: #12283d; color: #e0f2fe; }
                 QPushButton#BtnLearn { border-color: #2b3b52; color: #cbd5e1; }
                 QPushButton#BtnLearn:hover { border-color: #38bdf8; color: #e0f2fe; }
                 QPushButton#BtnLearn:checked {
@@ -4210,6 +4889,11 @@ def run_gui(collector: TelemetryCollector, interval: float):
             self.btn_pause = QPushButton("Pause")
             self.btn_pause.clicked.connect(self._toggle_pause)
 
+            self.btn_stack = QPushButton("Stack")
+            self.btn_stack.setObjectName("BtnStack")
+            self.btn_stack.setToolTip("Inspect NVIDIA driver, CUDA versions, Node 1 vs Node 2 sync, and per-model package stacks")
+            self.btn_stack.clicked.connect(self._on_open_stack)
+
             self.btn_learn = QPushButton("? Learn")
             self.btn_learn.setObjectName("BtnLearn")
             self.btn_learn.setCheckable(True)
@@ -4246,6 +4930,7 @@ def run_gui(collector: TelemetryCollector, interval: float):
             hdr.addWidget(self.cmb_window)
             hdr.addWidget(self.cmb_rate)
             hdr.addWidget(self.btn_pause)
+            hdr.addWidget(self.btn_stack)
             hdr.addWidget(self.btn_learn)
             hdr.addWidget(self.btn_pdf)
             root.addLayout(hdr)
@@ -4335,6 +5020,12 @@ def run_gui(collector: TelemetryCollector, interval: float):
             self.lbl_queue = QLabel("Queue: —")
             self.lbl_queue.setWordWrap(True)
             self.lbl_queue.setStyleSheet("background: transparent; font-size: 10px; color: #38bdf8;")
+            self.lbl_stack = QLabel("Stack: —")
+            self.lbl_stack.setWordWrap(True)
+            self.lbl_stack.setCursor(Qt.PointingHandCursor)
+            self.lbl_stack.setToolTip("Click to view full CUDA, NVIDIA driver, and per-model runtime package versions")
+            self.lbl_stack.setStyleSheet("background: transparent; font-family: monospace; font-size: 10px; color: #7dd3fc;")
+            self.lbl_stack.mousePressEvent = self._on_stack_label_clicked
             self.lbl_disk = QLabel("NVMe: —")
             self.lbl_disk.setStyleSheet("background: transparent; font-size: 10px; color: #94a3b8;")
             l_lay.addLayout(l_hdr_row)
@@ -4342,6 +5033,7 @@ def run_gui(collector: TelemetryCollector, interval: float):
             l_lay.addWidget(self.lbl_nodes_mem)
             l_lay.addWidget(self.lbl_services)
             l_lay.addWidget(self.lbl_queue)
+            l_lay.addWidget(self.lbl_stack)
             l_lay.addWidget(self.lbl_disk)
             l_lay.addStretch(1)
 
@@ -4406,6 +5098,15 @@ def run_gui(collector: TelemetryCollector, interval: float):
             self.worker = PollWorker(col, sec)
             self.worker.updated.connect(self._on_update)
             self.worker.start()
+            self._collector = col
+
+        def _on_open_stack(self):
+            env_data = (self._last_snap or {}).get("env") or {}
+            dlg = StackEnvDialog(env_data, self._collector, parent=self)
+            dlg.exec_()
+
+        def _on_stack_label_clicked(self, _event):
+            self._on_open_stack()
 
         def _on_window_change(self, txt: str):
             pts = {"1m": 60, "5m": 300, "15m": 900}.get(txt, 60)
@@ -4490,8 +5191,10 @@ def run_gui(collector: TelemetryCollector, interval: float):
             wg = (self._last_snap.get("warpgrid") or {})
             model = wg.get("model") or "unknown"
             engine = wg.get("engine") or "unknown"
-            footer = f"DGX Spark Telemetry  ·  Captured {ts}  ·  {self._hostname}  ·  {model} ({engine})"
-            header_meta = f"{model} ({engine})  ·  {ts}"
+            env_line, _ = _format_env_oneliner(self._last_snap.get("env"), self._last_snap.get("cluster_memory"))
+            env_suffix = f"  ·  {env_line}" if env_line else ""
+            footer = f"DGX Spark Telemetry  ·  Captured {ts}  ·  {self._hostname}  ·  {model} ({engine}){env_suffix}"
+            header_meta = f"{model} ({engine})  ·  {ts}{env_suffix}"
             export_report_to_pdf(pix, out_path, footer, rows=rows, header_meta=header_meta)
 
         def _on_export_pdf(self):
@@ -4777,6 +5480,21 @@ def run_gui(collector: TelemetryCollector, interval: float):
             self.lbl_services.setText(" &nbsp;&nbsp; ".join(svcs))
 
             self.lbl_queue.setText(f"Queue: {s['queue_status'] or 'Idle / No local queue status'}")
+            env_txt, env_drift = _format_env_oneliner(s.get("env"), s.get("cluster_memory"))
+            if env_txt:
+                if env_drift > 0:
+                    self.lbl_stack.setText(f"Stack: {env_txt}  ⚠ {env_drift} DRIFT")
+                    self.lbl_stack.setStyleSheet("background: transparent; font-family: monospace; font-size: 10px; color: #fbbf24; font-weight: 700;")
+                    self.btn_stack.setText(f"Stack ⚠{env_drift}")
+                    self.btn_stack.setStyleSheet("background: #33270d; color: #fbbf24; border: 1px solid #f59e0b; border-radius: 6px; padding: 4px 10px; font-weight: 700; font-size: 11px;")
+                else:
+                    self.lbl_stack.setText(f"Stack: {env_txt}")
+                    self.lbl_stack.setStyleSheet("background: transparent; font-family: monospace; font-size: 10px; color: #7dd3fc;")
+                    self.btn_stack.setText("Stack")
+                    self.btn_stack.setStyleSheet("")
+            else:
+                self.lbl_stack.setText("Stack: Click to inspect CUDA, driver & model packages")
+                self.lbl_stack.setStyleSheet("background: transparent; font-family: monospace; font-size: 10px; color: #64748b;")
             dk = s.get("disk") or {}
             cd = s.get("cluster_disk") or {}
             s1d, s2d = cd.get("s1") or {}, cd.get("s2") or {}
@@ -4900,6 +5618,7 @@ def main():
     p = argparse.ArgumentParser(description="DGX Spark Cluster Telemetry (Interactive SSH TUI + PyQt5 GUI)")
     p.add_argument("--gui", action="store_true", help="Launch desktop GUI with live graphs")
     p.add_argument("--once", action="store_true", help="Print a single snapshot in terminal and exit")
+    p.add_argument("--env", action="store_true", help="Print cluster CUDA, driver, and per-model runtime versions and exit")
     p.add_argument("--json", action="store_true", help="Output a single JSON telemetry snapshot and exit")
     p.add_argument("--interval", type=float, default=1.0, help="Refresh interval in seconds (default: 1.0)")
     p.add_argument("--url", type=str, default=None, help="Explicit inference backend/metrics URL (auto-discovers local ports if omitted)")
@@ -4919,7 +5638,7 @@ def main():
     elif args.gui:
         run_gui(collector, max(0.5, args.interval))
     else:
-        run_cli(collector, once=args.once, interval=max(0.5, args.interval), compact=args.compact, ascii_mode=args.ascii)
+        run_cli(collector, once=args.once, interval=max(0.5, args.interval), compact=args.compact, ascii_mode=args.ascii, env_only=args.env)
 
 
 if __name__ == "__main__":

@@ -598,7 +598,19 @@ def main():
             assert code == 501, f"Expected 501 for /v1/messages when not enabled, got {code}"
             print("PASS 14: Repetition loop guard + Anthropic /v1/messages capability gate verified")
 
-            print("PASS all fake-worker gateway acceptance tests (14/14).")
+            # 15. /spark/env requires Bearer auth, returns host/runtime/drift schema, and /spark/cluster-mem includes env_summary
+            code_u, _, _ = http_req(base + "/spark/env")
+            assert code_u == 401, f"Expected 401 on unauthenticated /spark/env, got {code_u}"
+            code_e, _, raw_e = http_req(base + "/spark/env", key=test_key)
+            assert code_e == 200, f"Expected 200 from /spark/env, got {code_e}"
+            env_obj = json.loads(raw_e)
+            assert isinstance(env_obj.get("nodes"), dict) and isinstance(env_obj.get("runtimes"), list)
+            assert isinstance(env_obj.get("summary"), dict) and isinstance(env_obj.get("drift"), list)
+            code_m, _, raw_m = http_req(base + "/spark/cluster-mem", key=test_key)
+            assert code_m == 200 and isinstance(json.loads(raw_m).get("env_summary"), dict)
+            print("PASS 15: /spark/env auth + stack schema & /spark/cluster-mem env_summary verified")
+
+            print("PASS all fake-worker gateway acceptance tests (15/15).")
         finally:
             mgr.shutdown()
             gsrv.shutdown()
