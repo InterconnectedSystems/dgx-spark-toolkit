@@ -97,6 +97,176 @@ _PROBE_LOCK = threading.Lock()
 _PROBING_IDS: set[str] = set()
 _IMAGE_PKG_MEM_CACHE: dict[str, dict] | None = None
 
+_CPU_TEMP_PATHS: tuple[Path, ...] | None = None
+_CPU_TEMP_LOCK = threading.Lock()
+_GB10_CPU_ZONES = ("TS0P", "TS0E", "TS1P", "TS1E")
+
+
+def _discover_cpu_temp_paths() -> tuple[Path, ...]:
+    """Discover CPU die thermal sensor sysfs paths ONCE per process (zero per-poll scanning)."""
+    global _CPU_TEMP_PATHS
+    if _CPU_TEMP_PATHS is not None:
+        return _CPU_TEMP_PATHS
+    with _CPU_TEMP_LOCK:
+        if _CPU_TEMP_PATHS is not None:
+            return _CPU_TEMP_PATHS
+        therm_root = Path("/sys/class/thermal")
+        gb10_paths: list[Path] = []
+        tsoc_paths: list[Path] = []
+        named_paths: list[Path] = []
+        if therm_root.is_dir():
+            try:
+                zones = sorted(therm_root.glob("thermal_zone*"))
+            except OSError:
+                zones = []
+            for z in zones:
+                tfile = z / "temp"
+                if not tfile.is_file():
+                    continue
+                acpi_path = ""
+                for pf in (z / "device" / "path", z / "device" / "firmware_node" / "path"):
+                    try:
+                        if pf.is_file():
+                            acpi_path = pf.read_text(encoding="utf-8", errors="replace").strip()
+                            if acpi_path:
+                                break
+                    except OSError:
+                        pass
+                tail = acpi_path.rsplit(".", 1)[-1].upper() if acpi_path else ""
+                if tail in _GB10_CPU_ZONES:
+                    gb10_paths.append(tfile)
+                    continue
+                if tail == "TSOC":
+                    tsoc_paths.append(tfile)
+                try:
+                    ztype = (z / "type").read_text(encoding="utf-8", errors="replace").strip().lower()
+                except OSError:
+                    ztype = ""
+                if ztype in ("x86_pkg_temp", "cpu-thermal", "cpu_thermal", "soc-thermal", "soc_thermal", "tcpu"):
+                    named_paths.append(tfile)
+
+        if gb10_paths:
+            _CPU_TEMP_PATHS = tuple(gb10_paths)
+            return _CPU_TEMP_PATHS
+        if named_paths:
+            _CPU_TEMP_PATHS = tuple(named_paths)
+            return _CPU_TEMP_PATHS
+        if tsoc_paths:
+            _CPU_TEMP_PATHS = tuple(tsoc_paths)
+            return _CPU_TEMP_PATHS
+
+        hwmon_root = Path("/sys/class/hwmon")
+        hw_pref: list[Path] = []
+        hw_any: list[Path] = []
+        if hwmon_root.is_dir():
+            try:
+                hws = sorted(hwmon_root.glob("hwmon*"))
+            except OSError:
+                hws = []
+            for h in hws:
+                try:
+                    hname = (h / "name").read_text(encoding="utf-8", errors="replace").strip().lower()
+                except OSError:
+                    continue
+                if hname not in ("coretemp", "k10temp", "zenpower", "cpu_thermal", "acpitz"):
+                    continue
+                for inp in sorted(h.glob("temp*_input")):
+                    lbl_f = Path(str(inp).replace("_input", "_label"))
+                    lbl = ""
+                    try:
+                        if lbl_f.is_file():
+                            lbl = lbl_f.read_text(encoding="utf-8", errors="replace").strip().lower()
+                    except OSError:
+                        pass
+                    if any(tok in lbl for tok in ("package", "tctl", "tdie", "cpu")):
+                        hw_pref.append(inp)
+                    else:
+                        hw_any.append(inp)
+        _CPU_TEMP_PATHS = tuple(hw_pref or hw_any)
+        return _CPU_TEMP_PATHS
+
+
+def read_cpu_temp_c(paths: tuple[Path, ...] | None = None) -> float | None:
+    """Read peak CPU die temperature in Celsius via direct sysfs reads (~40 us, 0 subprocesses)."""
+    sensor_paths = _discover_cpu_temp_paths() if paths is None else paths
+    if not sensor_paths:
+        return None
+    best: float | None = None
+    for p in sensor_paths:
+        try:
+            raw = p.read_text(encoding="utf-8").strip()
+            val = float(raw)
+            c = (val / 1000.0) if val > 200.0 else val
+            if 0.0 < c < 140.0 and (best is None or c > best):
+                best = c
+        except Exception:
+            continue
+    return round(best, 1) if best is not None else None
+
+
+class CpuUsageTracker:
+    """Zero-allocation /proc/stat line-1 CPU utilization tracker (2 integers in memory)."""
+
+    __slots__ = ("_prev_total", "_prev_idle", "_last_pct", "_lock")
+
+    def __init__(self) -> None:
+        self._prev_total: int = 0
+        self._prev_idle: int = 0
+        self._last_pct: float | None = None
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def parse_proc_stat_line(line: str) -> tuple[int, int] | None:
+        parts = line.split()
+        if len(parts) < 5 or not parts[0].startswith("cpu"):
+            return None
+        try:
+            nums = [int(x) for x in parts[1:]]
+        except ValueError:
+            return None
+        idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+        total = sum(nums)
+        return total, idle
+
+    def sample_pct(self, stat_line: str | None = None) -> float | None:
+        if stat_line is None:
+            try:
+                with open("/proc/stat", "r", encoding="utf-8") as fh:
+                    stat_line = fh.readline()
+            except OSError:
+                return None
+        parsed = self.parse_proc_stat_line(stat_line)
+        if parsed is None:
+            return None
+        total, idle = parsed
+        with self._lock:
+            pt, pi, last_p = self._prev_total, self._prev_idle, self._last_pct
+            if pt <= 0:
+                self._prev_total, self._prev_idle = total, idle
+                return None
+            dt = total - pt
+            di = idle - pi
+            if dt <= 0:
+                return last_p if last_p is not None else 0.0
+            self._prev_total, self._prev_idle = total, idle
+            pct = round(max(0.0, min(100.0, (1.0 - (max(0, di) / dt)) * 100.0)), 1)
+            self._last_pct = pct
+            return pct
+
+
+def read_local_cpu(tracker: CpuUsageTracker | None = None) -> dict:
+    """Read local CPU utilization (%) and peak die temperature (C) with zero subprocesses."""
+    util = tracker.sample_pct() if tracker is not None else None
+    temp = read_cpu_temp_c()
+    if util is None and temp is None:
+        return {"available": False}
+    return {
+        "available": True,
+        "util_pct": float(util) if util is not None else 0.0,
+        "temp_c": float(temp) if temp is not None else 0.0,
+        "cores": os.cpu_count() or 0,
+    }
+
 
 def _can_sg_docker() -> bool:
     """Return True only if current user belongs to 'docker' group (avoids password hang)."""

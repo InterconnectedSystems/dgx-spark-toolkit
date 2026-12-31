@@ -266,6 +266,31 @@ def _read_local_disk() -> dict:
     return disk
 
 
+_LOCAL_CPU_CACHE: tuple[float, dict] = (0.0, {})
+_LOCAL_CPU_LOCK = threading.Lock()
+_LOCAL_CPU_TRACKER = _spark_env.CpuUsageTracker() if _spark_env is not None else None
+if _LOCAL_CPU_TRACKER is not None:
+    _LOCAL_CPU_TRACKER.sample_pct()
+
+
+def _read_local_cpu() -> dict:
+    global _LOCAL_CPU_CACHE
+    if _spark_env is None:
+        return {}
+    now = time.monotonic()
+    with _LOCAL_CPU_LOCK:
+        ts, cached = _LOCAL_CPU_CACHE
+        if cached and (now - ts) < 0.5:
+            return dict(cached)
+    try:
+        cpu = _spark_env.read_local_cpu(_LOCAL_CPU_TRACKER)
+    except Exception:
+        cpu = {}
+    with _LOCAL_CPU_LOCK:
+        _LOCAL_CPU_CACHE = (now, dict(cpu))
+    return cpu
+
+
 _PEER_ENV_LOCK = threading.Lock()
 _PEER_ENV_CACHE: dict = {}
 
@@ -339,6 +364,7 @@ def _collect_cluster_mem(mgr=None) -> dict:
     s1 = _read_local_mem()
     s2 = None
     s2_gpu = {}
+    s2_cpu = {}
     s2_disk = {}
     peer_url = os.environ.get("PEER_MEM_URL", PEER_MEM_URL).strip()
     skip_peer = (not peer_url) or (peer_url.lower() in ("none", "off", "disabled", "false", "0"))
@@ -349,6 +375,7 @@ def _collect_cluster_mem(mgr=None) -> dict:
                 d = json.loads(r.read().decode("utf-8"))
                 s2 = d.get("memory")
                 s2_gpu = d.get("gpu") or {}
+                s2_cpu = d.get("cpu") or {}
                 s2_disk = d.get("disk") or {}
                 s2_env = d.get("env")
                 if isinstance(s2_env, dict) and s2_env:
@@ -376,6 +403,8 @@ def _collect_cluster_mem(mgr=None) -> dict:
         "s2": s2,
         "s1_gpu": _read_local_gpu(),
         "s2_gpu": s2_gpu,
+        "s1_cpu": _read_local_cpu(),
+        "s2_cpu": s2_cpu,
         "s1_disk": _read_local_disk(),
         "s2_disk": s2_disk,
         "env_summary": env_summary,

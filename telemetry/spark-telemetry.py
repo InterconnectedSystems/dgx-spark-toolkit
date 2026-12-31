@@ -524,6 +524,17 @@ class TelemetryCollector:
         self._cached_env: dict = {}
         self._env_ts: float = 0.0
         self._env_model: str = ""
+        self._cpu_tracker = _spark_env.CpuUsageTracker() if _spark_env is not None else None
+        if self._cpu_tracker is not None:
+            self._cpu_tracker.sample_pct()
+
+    def _fetch_cpu(self) -> dict:
+        if _spark_env is None:
+            return {"available": False}
+        try:
+            return _spark_env.read_local_cpu(self._cpu_tracker)
+        except Exception:
+            return {"available": False}
 
     def _fetch_env(self, force: bool = False) -> dict:
         now = time.monotonic()
@@ -1660,6 +1671,20 @@ class TelemetryCollector:
             "s2_throttled": _is_throttled(s2_gpu),
         }
 
+        local_cpu = self._fetch_cpu()
+        gw_s1_cpu = cluster_mem.get("s1_cpu") or {}
+        gw_s2_cpu = cluster_mem.get("s2_cpu") or {}
+        if is_node2:
+            s1_cpu = gw_s1_cpu
+            s2_cpu = local_cpu if local_cpu.get("available") else gw_s2_cpu
+        elif is_node1:
+            s1_cpu = local_cpu if local_cpu.get("available") else gw_s1_cpu
+            s2_cpu = gw_s2_cpu
+        else:
+            s1_cpu = gw_s1_cpu if gw_s1_cpu else (local_cpu if local_cpu.get("available") else {})
+            s2_cpu = gw_s2_cpu
+        cluster_cpu = {"s1": s1_cpu, "s2": s2_cpu}
+
         gw_s1_disk = cluster_mem.get("s1_disk") or {}
         gw_s2_disk = cluster_mem.get("s2_disk") or {}
         if is_node2:
@@ -1771,6 +1796,8 @@ class TelemetryCollector:
             "prompt_stats": prompt_stats,
             "gpu": local_gpu,
             "cluster_gpu": cluster_gpu,
+            "cpu": local_cpu,
+            "cluster_cpu": cluster_cpu,
             "memory": local_mem,
             "cluster_memory": cluster_mem,
             "rdma": self._fetch_rdma(),
@@ -2593,6 +2620,24 @@ def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140,
             s2_clk = f" · {s2g['clock_mhz']:.0f}MHz" if s2g.get("clock_mhz") else ""
             th2 = " [bold red]THROTTLED[/]" if cg.get("s2_throttled") else ""
             gpu_lines.append(f"Node 2:   [bold]{s2g.get('util_pct', 0.0):3.0f}%[/] · [{t2_col}]{t2:.0f}°C[/] · {float(s2g.get('power_w', 0.0)):.1f}W{s2_clk}{th2}")
+        cc = snap.get("cluster_cpu") or {}
+        s1c, s2c = cc.get("s1") or {}, cc.get("s2") or {}
+        has_c1 = bool(s1c.get("available") or ("util_pct" in s1c) or ("temp_c" in s1c))
+        has_c2 = bool(s2c.get("available") or ("util_pct" in s2c) or ("temp_c" in s2c))
+        if has_c1 or has_c2:
+            def _fmt_cpu_c(tag: str, cd: dict) -> str:
+                cu = float(cd.get("util_pct", 0.0))
+                ct = float(cd.get("temp_c", 0.0))
+                ccol = "green" if ct < 75 else ("yellow" if ct < 88 else "red")
+                tp = f" [{ccol}]{ct:.0f}°C[/]" if ct > 0.5 else ""
+                pfx = f"{tag} " if tag else ""
+                return f"{pfx}[bold]{cu:2.0f}%[/]{tp}"
+            if has_c1 and has_c2:
+                gpu_lines.append(f"CPUs:     {_fmt_cpu_c('N1', s1c)} · {_fmt_cpu_c('N2', s2c)}")
+            elif has_c1:
+                gpu_lines.append(f"CPU (N1): {_fmt_cpu_c('', s1c)}")
+            else:
+                gpu_lines.append(f"CPU (N2): {_fmt_cpu_c('', s2c)}")
         tot_w = round(float(s1g.get("power_w", 0.0)) + float(s2g.get("power_w", 0.0)), 1)
         if tot_w <= 0.0:
             tot_w = float(cg.get("total_power_w", 0.0))
@@ -2649,7 +2694,7 @@ def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140,
         kpi_top.add_row(col1, col2)
 
         kpi_bot = Table(expand=True, box=None, padding=(0, 1))
-        kpi_bot.add_column("GPU & Power", ratio=1)
+        kpi_bot.add_column("GPU, CPU & Power", ratio=1)
         kpi_bot.add_column("Unified RAM & NVMe", ratio=1)
         kpi_bot.add_row(col3, col4)
 
@@ -2658,7 +2703,7 @@ def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140,
         kpi = Table(expand=True, box=None, padding=(0, 1))
         kpi.add_column("Inference & KV", ratio=1)
         kpi.add_column("Speculation & Cache", ratio=1)
-        kpi.add_column("GPU & Power", ratio=1)
+        kpi.add_column("GPU, CPU & Power", ratio=1)
         kpi.add_column("Unified RAM & NVMe", ratio=1)
         kpi.add_row(col1, col2, col3, col4)
         items.append(Panel(kpi, title="[bold]Cluster Overview[/]", border_style="cyan"))
@@ -2700,7 +2745,7 @@ def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140,
 
     # Recent Requests table with height-aware row cap so bottom key legend never clips off-screen
     recent = snap.get("recent") or []
-    overhead = (28 if compact else 23) + (4 if (live_req or wg.get("active_slots", 0) > 0) else 0)
+    overhead = (29 if compact else 24) + (4 if (live_req or wg.get("active_slots", 0) > 0) else 0)
     max_req_rows = max(2, min(8, height - overhead)) if state is not None else 8
     visible_recent = recent[:max_req_rows]
     if visible_recent:
@@ -3758,19 +3803,25 @@ def run_gui(collector: TelemetryCollector, interval: float):
             s2_u = float(s2g.get("util_pct") or 0.0)
             s1_t = float(s1g.get("temp_c") or 0.0)
             s2_t = float(s2g.get("temp_c") or 0.0)
+            cc = snap.get("cluster_cpu") or {}
+            s1c, s2c = cc.get("s1") or {}, cc.get("s2") or {}
+            c1_u, c1_t = float(s1c.get("util_pct") or 0.0), float(s1c.get("temp_c") or 0.0)
+            c2_u, c2_t = float(s2c.get("util_pct") or 0.0), float(s2c.get("temp_c") or 0.0)
             diff = abs(s1_u - s2_u)
             bal = "Perfectly balanced across both GPUs." if diff <= 10 else f"Split load ({diff:.0f}% gap — normal for 1-node models)."
+            cpu_live = f" CPUs: N1 {c1_u:.0f}% {c1_t:.0f}°C / N2 {c2_u:.0f}% {c2_t:.0f}°C." if (c1_t > 0 or c2_t > 0) else ""
             return {
-                "title": "Dual-Node GPU & Thermals Graph",
-                "tagline": "Verifies both Sparks share the work evenly and stay cool",
+                "title": "Dual-Node GPU / CPU & Thermals Graph",
+                "tagline": "Overlays GPU (solid) & CPU (dashed) load and temps on one 0–100 scale",
                 "accent": "#22c55e",
-                "intro": "Shows GPU workload (%) and chip temperature (°C) for both Spark 1 and Spark 2 on the same 0–100 scale so you can verify dual-node teamwork at a glance.",
-                "live": f"Load: S1 {s1_u:.0f}% / S2 {s2_u:.0f}% ({bal}) Temps: S1 {s1_t:.0f}°C / S2 {s2_t:.0f}°C.",
+                "intro": "Plots GPU workload (%) and chip temperature (°C) as solid lines alongside CPU utilization (%) and peak die temperature (°C) as dashed lines for both Node 1 and Node 2. Use the All / GPU / CPU pill in the top-right corner to filter.",
+                "live": f"GPUs: N1 {s1_u:.0f}% {s1_t:.0f}°C / N2 {s2_u:.0f}% {s2_t:.0f}°C ({bal}){cpu_live}",
                 "items": [
-                    ("S1% / S2%", "GPU utilization on Spark 1 (green) and Spark 2 (cyan). Should move in lockstep on 2-node models."),
-                    ("S1°C / S2°C", "GPU temperatures (amber / rose). Steady plateau in the 60s–70s means cooling is keeping up."),
+                    ("G1% / G2% & G1°C / G2°C (solid)", "GPU utilization (green/cyan) and GPU temps (amber/rose) on Node 1 & Node 2."),
+                    ("C1% / C2% & C1°C / C2°C (dashed)", "CPU utilization (lime/sky) and peak CPU die temp (purple/pink) read directly from kernel procfs/sysfs."),
+                    ("All / GPU / CPU button", "Click to toggle between combined overlay, GPU-only, or CPU-only curves."),
                 ],
-                "healthy": "Both lines near 90–100% during generation = zero bottleneck. Temps staying below 82°C = cool and healthy.",
+                "healthy": "GPUs near 90–100% and <82°C during decode; CPU die temps under 90°C during heavy tool/offload bursts.",
             }
 
         if key == "graph_rdma":
@@ -3987,7 +4038,8 @@ def run_gui(collector: TelemetryCollector, interval: float):
     class SmoothGraphWidget(QFrame):
         def __init__(self, title: str, unit: str, series_spec: list[tuple[str, str]],
                      fixed_max: float | None = None, history: int = 900, window: int = 60,
-                     show_peak: bool = True, info_badge: InfoBadge | None = None):
+                     show_peak: bool = True, info_badge: InfoBadge | None = None,
+                     dashed_indices: set[int] | None = None, mode_button: QPushButton | None = None):
             super().__init__()
             self.title = title
             self.unit = unit
@@ -3997,18 +4049,34 @@ def run_gui(collector: TelemetryCollector, interval: float):
             self.window = window
             self.show_peak = show_peak
             self.info_badge = info_badge
+            self.dashed_indices: set[int] = set(dashed_indices or ())
+            self.visible_indices: set[int] | None = None
+            self.mode_button = mode_button
             self.data: list[deque[float]] = [deque(maxlen=history) for _ in series_spec]
             self.setMinimumHeight(180)
             self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
             self.setObjectName("GraphCard")
+            if self.mode_button is not None:
+                self.mode_button.setParent(self)
+                self.mode_button.show()
             if self.info_badge is not None:
                 self.info_badge.setParent(self)
                 self.info_badge.show()
 
         def resizeEvent(self, event):
             super().resizeEvent(event)
+            rx = self.width() - 8
             if self.info_badge is not None:
-                self.info_badge.move(self.width() - self.info_badge.width() - 8, 8)
+                rx -= self.info_badge.width()
+                self.info_badge.move(rx, 8)
+                rx -= 6
+            if self.mode_button is not None:
+                rx -= self.mode_button.width()
+                self.mode_button.move(rx, 8)
+
+        def set_visible_indices(self, indices: set[int] | None):
+            self.visible_indices = set(indices) if indices is not None else None
+            self.update()
 
         def set_window(self, pts: int):
             self.window = max(10, min(self.history, int(pts)))
@@ -4026,41 +4094,68 @@ def run_gui(collector: TelemetryCollector, interval: float):
             p.setRenderHint(QPainter.Antialiasing, True)
             w, h = self.width(), self.height()
 
-            # Slice visible window
             vis = [list(d)[-self.window:] for d in self.data]
+            active_idx = [
+                i for i in range(len(self.series_spec))
+                if (self.visible_indices is None or i in self.visible_indices)
+            ]
 
             # Header inside card
             p.setPen(QColor("#e2e8f0"))
             p.setFont(QFont("Sans Serif", 10, QFont.Bold))
-            p.drawText(14, 24, self.title)
+            p.drawText(14, 23, self.title)
 
-            # Legend + live values (+ peak of primary series) on right (leave room for ⓘ badge)
-            rx = w - (36 if self.info_badge is not None else 14)
+            right_pad = 14
+            if self.info_badge is not None:
+                right_pad += self.info_badge.width() + 8
+            if self.mode_button is not None:
+                right_pad += self.mode_button.width() + 8
+
+            two_row_legend = len(active_idx) > 4
             p.setFont(QFont("Monospace", 8, QFont.Bold))
-            if self.show_peak and vis and vis[0]:
-                pk = max(vis[0])
-                pk_lbl = f"Peak {pk:.1f}{self.unit}"
-                tw = p.fontMetrics().horizontalAdvance(pk_lbl)
-                rx -= tw
-                p.setPen(QColor("#64748b"))
-                p.drawText(rx, 24, pk_lbl)
-                rx -= 14
+            if two_row_legend:
+                row1_idx = [i for i in active_idx if i not in self.dashed_indices]
+                row2_idx = [i for i in active_idx if i in self.dashed_indices]
+                for row_y, prefix, idxs in ((37, "GPU:", row1_idx), (49, "CPU:", row2_idx)):
+                    lx = 14
+                    p.setPen(QColor("#64748b"))
+                    p.drawText(lx, row_y, prefix)
+                    lx += p.fontMetrics().horizontalAdvance(prefix) + 8
+                    for idx in idxs:
+                        name, col_hex = self.series_spec[idx]
+                        val = vis[idx][-1] if vis[idx] else 0.0
+                        dash_tag = "--" if idx in self.dashed_indices else ""
+                        label = f"{dash_tag}{name}:{val:.0f}{self.unit}"
+                        p.setPen(QColor(col_hex))
+                        p.drawText(lx, row_y, label)
+                        lx += p.fontMetrics().horizontalAdvance(label) + 10
+                top = 58
+            else:
+                rx = w - right_pad
+                if self.show_peak and active_idx and vis[active_idx[0]]:
+                    pk = max(vis[active_idx[0]])
+                    pk_lbl = f"Peak {pk:.1f}{self.unit}"
+                    tw = p.fontMetrics().horizontalAdvance(pk_lbl)
+                    rx -= tw
+                    p.setPen(QColor("#64748b"))
+                    p.drawText(rx, 23, pk_lbl)
+                    rx -= 14
 
-            for idx in range(len(self.series_spec) - 1, -1, -1):
-                name, col_hex = self.series_spec[idx]
-                val = vis[idx][-1] if vis[idx] else 0.0
-                label = f"{name}: {val:.1f}{self.unit}"
-                tw = p.fontMetrics().horizontalAdvance(label)
-                rx -= tw
-                p.setPen(QColor(col_hex))
-                p.drawText(rx, 24, label)
-                rx -= 12
+                for idx in reversed(active_idx):
+                    name, col_hex = self.series_spec[idx]
+                    val = vis[idx][-1] if vis[idx] else 0.0
+                    label = f"{name}: {val:.1f}{self.unit}"
+                    tw = p.fontMetrics().horizontalAdvance(label)
+                    rx -= tw
+                    p.setPen(QColor(col_hex))
+                    p.drawText(rx, 23, label)
+                    rx -= 12
+                top = 38
 
-            # Plot bounds
-            left, top, right, bottom = 46, 38, w - 14, h - 18
+            left, right, bottom = 46, w - 14, h - 18
             pw, ph = max(10, right - left), max(10, bottom - top)
 
-            obs_max = max((max(d) for d in vis if d), default=1.0)
+            obs_max = max((max(vis[i]) for i in active_idx if vis[i]), default=1.0)
             if self.fixed_max is not None:
                 ymax = max(self.fixed_max, obs_max * 1.05)
             else:
@@ -4078,7 +4173,8 @@ def run_gui(collector: TelemetryCollector, interval: float):
                 lbl = f"{val_lbl:.0f}" if ymax >= 10 else f"{val_lbl:.1f}"
                 p.drawText(6, int(y + 4), lbl)
 
-            for idx, (_, col_hex) in enumerate(self.series_spec):
+            for draw_pos, idx in enumerate(active_idx):
+                _, col_hex = self.series_spec[idx]
                 pts_vals = vis[idx]
                 if len(pts_vals) < 2:
                     continue
@@ -4097,20 +4193,22 @@ def run_gui(collector: TelemetryCollector, interval: float):
                     line_path.quadTo(coords[i - 1], mid)
                 line_path.lineTo(coords[-1])
 
-                # Subtle fill for first two series (keeps 4-series GPU graph ultra-clean!)
                 c = QColor(col_hex)
-                if idx < 2:
+                is_dashed = idx in self.dashed_indices
+                if draw_pos < 2 and not is_dashed:
                     fill_path = QPainterPath(line_path)
                     fill_path.lineTo(coords[-1].x(), bottom)
                     fill_path.lineTo(coords[0].x(), bottom)
                     fill_path.closeSubpath()
                     grad = QLinearGradient(0, top, 0, bottom)
-                    alpha_top = 68 if len(self.series_spec) <= 2 else 36
+                    alpha_top = 68 if len(active_idx) <= 2 else 32
                     grad.setColorAt(0.0, QColor(c.red(), c.green(), c.blue(), alpha_top))
                     grad.setColorAt(1.0, QColor(c.red(), c.green(), c.blue(), 3))
                     p.fillPath(fill_path, grad)
 
-                pen = QPen(c, 2.1 if idx < 2 else 1.7)
+                pen = QPen(c, 1.6 if is_dashed else (2.1 if draw_pos < 2 else 1.7))
+                if is_dashed:
+                    pen.setStyle(Qt.DashLine)
                 pen.setCapStyle(Qt.RoundCap)
                 pen.setJoinStyle(Qt.RoundJoin)
                 p.setBrush(Qt.NoBrush)
@@ -4120,7 +4218,7 @@ def run_gui(collector: TelemetryCollector, interval: float):
                 last = coords[-1]
                 p.setBrush(c)
                 p.setPen(Qt.NoPen)
-                p.drawEllipse(last, 3.4, 3.4)
+                p.drawEllipse(last, 2.8 if is_dashed else 3.4, 2.8 if is_dashed else 3.4)
 
             p.end()
 
@@ -5017,11 +5115,27 @@ def run_gui(collector: TelemetryCollector, interval: float):
                 "Inference Throughput (tok/s)", " t/s", [("Live", "#76b900"), ("Avg", "#00d4ff")],
                 info_badge=_mk_info("graph_tps", "#76b900", "Live vs. average token generation speed over time"),
             )
+            self._gpu_graph_mode = "All"
+            self.btn_gpu_mode = QPushButton("All")
+            self.btn_gpu_mode.setFixedSize(46, 18)
+            self.btn_gpu_mode.setCursor(Qt.PointingHandCursor)
+            self.btn_gpu_mode.setToolTip("Cycle graph overlay: All (GPU solid + CPU dashed) · GPU only · CPU only")
+            self.btn_gpu_mode.setStyleSheet(
+                "QPushButton { background: #142234; color: #7dd3fc; border: 1px solid #243b55; "
+                "border-radius: 9px; padding: 0px 6px; font-size: 9px; font-weight: 700; }"
+                "QPushButton:hover { border-color: #38bdf8; color: #f0f9ff; }"
+            )
+            self.btn_gpu_mode.clicked.connect(self._cycle_gpu_graph_mode)
             self.g_gpu = SmoothGraphWidget(
-                "Dual-Node GB10 GPU & Thermals", "",
-                [("S1%", "#22c55e"), ("S2%", "#00d4ff"), ("S1°C", "#f59e0b"), ("S2°C", "#fb7185")],
+                "Dual-Node GB10 GPU / CPU & Thermals", "",
+                [
+                    ("G1%", "#22c55e"), ("G2%", "#00d4ff"), ("G1°C", "#f59e0b"), ("G2°C", "#fb7185"),
+                    ("C1%", "#a3e635"), ("C2%", "#38bdf8"), ("C1°C", "#c084fc"), ("C2°C", "#f472b6"),
+                ],
                 fixed_max=100.0, show_peak=False,
-                info_badge=_mk_info("graph_gpu", "#22c55e", "Dual-node GPU load balance & temperatures"),
+                dashed_indices={4, 5, 6, 7},
+                mode_button=self.btn_gpu_mode,
+                info_badge=_mk_info("graph_gpu", "#22c55e", "Dual-node GPU (solid) & CPU (dashed) load & temperatures"),
             )
             self.g_rdma = SmoothGraphWidget(
                 "Dual-Rail RoCE Bandwidth (MB/s)", " MB/s", [("Rail 0", "#00d4ff"), ("Rail 1", "#a855f7")],
@@ -5150,6 +5264,18 @@ def run_gui(collector: TelemetryCollector, interval: float):
 
         def _on_stack_label_clicked(self, _event):
             self._on_open_stack()
+
+        def _cycle_gpu_graph_mode(self):
+            order = ("All", "GPU", "CPU")
+            nxt = order[(order.index(self._gpu_graph_mode) + 1) % len(order)]
+            self._gpu_graph_mode = nxt
+            self.btn_gpu_mode.setText(nxt)
+            if nxt == "GPU":
+                self.g_gpu.set_visible_indices({0, 1, 2, 3})
+            elif nxt == "CPU":
+                self.g_gpu.set_visible_indices({4, 5, 6, 7})
+            else:
+                self.g_gpu.set_visible_indices(None)
 
         def _on_window_change(self, txt: str):
             pts = {"1m": 60, "5m": 300, "15m": 900}.get(txt, 60)
@@ -5427,6 +5553,15 @@ def run_gui(collector: TelemetryCollector, interval: float):
 
             s1g = cg.get("s1") or {}
             s2g = cg.get("s2") or {}
+            cc = s.get("cluster_cpu") or {}
+            s1c = cc.get("s1") or {}
+            s2c = cc.get("s2") or {}
+            local_cpu = s.get("cpu") or {}
+            has_c1 = bool(s1c.get("available") or ("util_pct" in s1c) or ("temp_c" in s1c))
+            has_c2 = bool(s2c.get("available") or ("util_pct" in s2c) or ("temp_c" in s2c))
+            if not has_c1 and not has_c2 and local_cpu.get("available"):
+                s1c = local_cpu
+                has_c1 = True
             has_s1 = ("util_pct" in s1g) or ("power_w" in s1g)
             has_s2 = ("util_pct" in s2g) or ("power_w" in s2g)
             if not has_s1 and not has_s2 and gpu.get("available"):
@@ -5451,6 +5586,12 @@ def run_gui(collector: TelemetryCollector, interval: float):
                     s2_clk = f"{s2g.get('clock_mhz', 0):.0f}MHz" if s2g.get("clock_mhz") else "?MHz"
                     sub_parts.append(f"S2 {s2_clk} {s2g.get('temp_c', 0):.0f}°")
                     utils.append(float(s2g.get("util_pct", 0.0)))
+                if has_c1 and has_c2 and (s1c.get("temp_c", 0) > 0 or s2c.get("temp_c", 0) > 0):
+                    sub_parts.append(f"CPU {s1c.get('temp_c', 0):.0f}°/{s2c.get('temp_c', 0):.0f}°")
+                elif has_c1 and s1c.get("temp_c", 0) > 0:
+                    sub_parts.append(f"CPU {s1c.get('util_pct', 0):.0f}% {s1c.get('temp_c', 0):.0f}°")
+                elif has_c2 and s2c.get("temp_c", 0) > 0:
+                    sub_parts.append(f"CPU {s2c.get('util_pct', 0):.0f}% {s2c.get('temp_c', 0):.0f}°")
                 avg_util = (sum(utils) / len(utils)) if utils else 0.0
                 partial_tag = " (N2)" if (has_s2 and not has_s1) else ""
                 if throttled:
@@ -5479,9 +5620,11 @@ def run_gui(collector: TelemetryCollector, interval: float):
                 )
                 s1_gstr = f"  GPU {s1g['util_pct']:.0f}% {s1g['temp_c']:.0f}°C {s1g['power_w']:.0f}W" if has_s1 else ""
                 s2_gstr = f"  GPU {s2g['util_pct']:.0f}% {s2g['temp_c']:.0f}°C {s2g['power_w']:.0f}W" if has_s2 else ""
+                s1_cstr = f"  CPU {s1c.get('util_pct', 0):.0f}% {s1c.get('temp_c', 0):.0f}°C" if has_c1 else ""
+                s2_cstr = f"  CPU {s2c.get('util_pct', 0):.0f}% {s2c.get('temp_c', 0):.0f}°C" if has_c2 else ""
                 self.lbl_nodes_mem.setText(
-                    f"S1: {s1m['used_gib']:5.1f}/{s1m['total_gib']:.1f}G ({s1m['avail_gib']:4.1f}G free){s1_gstr}\n"
-                    f"S2: {s2m['used_gib']:5.1f}/{s2m['total_gib']:.1f}G ({s2m['avail_gib']:4.1f}G free){s2_gstr}"
+                    f"S1: {s1m['used_gib']:5.1f}/{s1m['total_gib']:.1f}G ({s1m['avail_gib']:4.1f}G free){s1_gstr}{s1_cstr}\n"
+                    f"S2: {s2m['used_gib']:5.1f}/{s2m['total_gib']:.1f}G ({s2m['avail_gib']:4.1f}G free){s2_gstr}{s2_cstr}"
                 )
             else:
                 self.card_mem.set_data(
@@ -5489,8 +5632,10 @@ def run_gui(collector: TelemetryCollector, interval: float):
                     f"Free {mem.get('avail_gib', 0):.1f}G · Swap {mem.get('swap_used_gib', 0):.1f}G (1 node)",
                     pct=mem.get("used_pct", 0),
                 )
+                one_c = s1c if has_c1 else (s2c if has_c2 else {})
+                c_txt = f"  CPU {one_c.get('util_pct', 0):.0f}% {one_c.get('temp_c', 0):.0f}°C" if (has_c1 or has_c2) else ""
                 self.lbl_nodes_mem.setText(
-                    f"Local ({s['host']}): {mem.get('used_gib', 0):.1f}/{mem.get('total_gib', 0):.1f} GiB"
+                    f"Local ({s['host']}): {mem.get('used_gib', 0):.1f}/{mem.get('total_gib', 0):.1f} GiB{c_txt}"
                 )
 
             # Graphs
@@ -5500,6 +5645,10 @@ def run_gui(collector: TelemetryCollector, interval: float):
                 float(s2g.get("util_pct", 0.0)) if has_s2 else 0.0,
                 float(s1g.get("temp_c", 0.0)) if has_s1 else 0.0,
                 float(s2g.get("temp_c", 0.0)) if has_s2 else 0.0,
+                float(s1c.get("util_pct", 0.0)) if has_c1 else 0.0,
+                float(s2c.get("util_pct", 0.0)) if has_c2 else 0.0,
+                float(s1c.get("temp_c", 0.0)) if has_c1 else 0.0,
+                float(s2c.get("temp_c", 0.0)) if has_c2 else 0.0,
             ])
             r0 = (rdma[0]["rx_mbs"] + rdma[0]["tx_mbs"]) if len(rdma) > 0 else 0.0
             r1 = (rdma[1]["rx_mbs"] + rdma[1]["tx_mbs"]) if len(rdma) > 1 else 0.0

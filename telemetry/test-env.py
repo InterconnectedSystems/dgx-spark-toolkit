@@ -238,6 +238,25 @@ def test_tui_env_view_and_oneliner():
     print("PASS 7: TUI _build_env_view (80 & 140 cols), keycap legend, and _format_env_oneliner")
 
 
+def test_cpu_tracker_and_temp_reader():
+    tr = spark_env.CpuUsageTracker()
+    assert tr.sample_pct("cpu  100 0 100 800 0 0 0 0 0 0") is None
+    assert tr.sample_pct("cpu  250 0 200 1550 0 0 0 0 0 0") == 25.0
+    assert tr.sample_pct("cpu  250 0 200 1550 0 0 0 0 0 0") == 25.0
+
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        p1 = Path(td) / "t1"
+        p2 = Path(td) / "t2"
+        p1.write_text("68500\n", encoding="utf-8")
+        p2.write_text("84200\n", encoding="utf-8")
+        assert spark_env.read_cpu_temp_c((p1, p2)) == 84.2
+
+    live_cpu = spark_env.read_local_cpu(spark_env.CpuUsageTracker())
+    assert isinstance(live_cpu, dict) and "available" in live_cpu
+    print("PASS 8: CpuUsageTracker delta math & zero-subprocess temp reader")
+
+
 def main():
     test_parse_nvidia_smi_header()
     test_parse_cuda_version_json()
@@ -246,7 +265,8 @@ def main():
     test_drift_and_compat_notes()
     test_idle_gate_blocks_image_probe()
     test_tui_env_view_and_oneliner()
-    print("PASS all spark_env & telemetry stack unit tests (7/7).")
+    test_cpu_tracker_and_temp_reader()
+    print("PASS all spark_env & telemetry stack unit tests (8/8).")
 
 
 if __name__ == "__main__":

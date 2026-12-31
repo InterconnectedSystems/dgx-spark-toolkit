@@ -131,6 +131,20 @@ def read_disk() -> dict:
         return {}
 
 
+_CPU_TRACKER = _spark_env.CpuUsageTracker() if _spark_env is not None else None
+if _CPU_TRACKER is not None:
+    _CPU_TRACKER.sample_pct()
+
+
+def read_cpu() -> dict:
+    if _spark_env is None:
+        return {}
+    try:
+        return _spark_env.read_local_cpu(_CPU_TRACKER)
+    except Exception:
+        return {}
+
+
 def read_env(force: bool = False) -> dict:
     if _spark_env is None:
         return {}
@@ -155,6 +169,7 @@ class Handler(BaseHTTPRequestHandler):
         payload = json.dumps({
             "memory": read_mem(),
             "gpu": read_gpu(),
+            "cpu": read_cpu(),
             "disk": read_disk(),
             "env": read_env(force=force),
         }).encode("utf-8")

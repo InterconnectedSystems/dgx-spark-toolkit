@@ -607,7 +607,8 @@ def main():
             assert isinstance(env_obj.get("nodes"), dict) and isinstance(env_obj.get("runtimes"), list)
             assert isinstance(env_obj.get("summary"), dict) and isinstance(env_obj.get("drift"), list)
             code_m, _, raw_m = http_req(base + "/spark/cluster-mem", key=test_key)
-            assert code_m == 200 and isinstance(json.loads(raw_m).get("env_summary"), dict)
+            cm_obj = json.loads(raw_m)
+            assert code_m == 200 and isinstance(cm_obj.get("env_summary"), dict) and isinstance(cm_obj.get("s1_cpu"), dict) and isinstance(cm_obj.get("s2_cpu"), dict)
             print("PASS 15: /spark/env auth + stack schema & /spark/cluster-mem env_summary verified")
 
             print("PASS all fake-worker gateway acceptance tests (15/15).")

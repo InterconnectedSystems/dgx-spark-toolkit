@@ -213,6 +213,189 @@ def make_synthetic_rows() -> list[dict]:
     ]
 
 
+def make_synthetic_env() -> dict:
+    s1 = {
+        "host": "spark-node1",
+        "gpu_name": "NVIDIA GB10",
+        "driver": "595.112.07",
+        "driver_cuda": "13.2",
+        "host_cuda": "13.0.3",
+        "nvcc": "13.0.88",
+        "cudart": "13.0.96",
+        "dgx_os": "7.6.0",
+        "os": "Ubuntu 24.04.5 LTS",
+        "kernel": "7.0.0-1028-nvidia",
+        "docker": "29.6.2",
+        "container_toolkit": "1.20.3",
+        "rdma_core": "50.0",
+        "python": "3.12.3",
+        "warpgrid": "v0.11.1",
+        "nccl_host": "2.28.9",
+        "host_ml_packages": {},
+        "docker_images": {
+            "eugr/spark-vllm-b12x:latest": "c34501ebfa79",
+            "ds41-fast:v0.20.0-sm121a-cuda135": "5ba09446b21b",
+            "tensorfold-dsv41:tp2": "bc25ea728449",
+            "m5f-plus:latest": "c2c04abff8a2",
+        },
+    }
+    s2 = dict(s1, host="spark-node2")
+    return {
+        "collected_at": "2026-12-30 14:22:19 UTC",
+        "active_model": "GLM-5.3-Flash",
+        "active_runtime": "vllm",
+        "nodes": {"s1": s1, "s2": s2},
+        "runtimes": [
+            {
+                "family": "vllm",
+                "label": "vLLM",
+                "active": True,
+                "active_model": "GLM-5.3-Flash",
+                "models": ["GLM-5.3-Flash"],
+                "deployment": "docker",
+                "engine_version": "0.14.0",
+                "cuda_version": "13.0.2",
+                "cuda_note": "container toolkit",
+                "arch": "sm_121a",
+                "artifact": "eugr/spark-vllm-b12x:latest",
+                "image_id": "c34501ebfa79",
+                "s2_image_id": "c34501ebfa79",
+                "nodes_sync": "match",
+                "packages": {
+                    "Engine": "vLLM 0.14.0",
+                    "CUDA": "13.0.2",
+                    "PyTorch": "2.13.0",
+                    "Triton": "3.6.0",
+                    "FlashInfer": "0.3.2",
+                    "NCCL": "2.28.3",
+                    "cuBLAS": "13.1.0.3",
+                },
+                "packages_pending": False,
+            },
+            {
+                "family": "ds41-fast",
+                "label": "ds41-fast",
+                "active": False,
+                "active_model": "",
+                "models": ["DeepSeek-V4.1-Flash-1214-Lossless"],
+                "deployment": "docker",
+                "engine_version": "v0.20.0",
+                "cuda_version": "13.5",
+                "cuda_note": "bundled (/opt/ds41-cuda-lib)",
+                "arch": "sm_121a",
+                "artifact": "ds41-fast:v0.20.0-sm121a-cuda135",
+                "image_id": "5ba09446b21b",
+                "s2_image_id": "5ba09446b21b",
+                "nodes_sync": "match",
+                "packages": {
+                    "Engine": "ds41-fast v0.20.0 (release-verified)",
+                    "CUDA": "13.5 (bundled)",
+                    "Runtime": "C++/CUDA (ds41-serve + libds41_fast.so)",
+                    "Offload": "NVMe io_uring",
+                    "Vision": "native",
+                },
+                "packages_pending": False,
+            },
+            {
+                "family": "mia-dsv41",
+                "label": "TensorFold",
+                "active": False,
+                "active_model": "",
+                "models": ["DeepSeek-V4.1-Flash-1214"],
+                "deployment": "docker",
+                "engine_version": "v1.6.1",
+                "cuda_version": "13.3.1",
+                "cuda_note": "container forward-compat",
+                "arch": "sm_121",
+                "artifact": "tensorfold-dsv41:tp2",
+                "image_id": "bc25ea728449",
+                "s2_image_id": "bc25ea728449",
+                "nodes_sync": "match",
+                "packages": {
+                    "Engine": "TensorFold v1.6.1 (zig-dsv41)",
+                    "CUDA": "13.3.1",
+                    "PyTorch": "2.13.0a0",
+                    "NGC Base": "26.07",
+                    "NCCL": "2.30.7",
+                    "cuDNN": "9.24.0",
+                    "TensorRT": "11.1.0",
+                },
+                "packages_pending": False,
+            },
+            {
+                "family": "plusten-m5f",
+                "label": "PlusTen m5f",
+                "active": False,
+                "active_model": "",
+                "models": ["NemoChonk-Flash-422B"],
+                "deployment": "docker",
+                "engine_version": "v1.0.14",
+                "cuda_version": "13.3.1",
+                "cuda_note": "container forward-compat",
+                "arch": "sm_121a",
+                "artifact": "m5f-plus:latest",
+                "image_id": "c2c04abff8a2",
+                "s2_image_id": "c2c04abff8a2",
+                "nodes_sync": "match",
+                "packages": {
+                    "Engine": "PlusTen m5f v1.0.14",
+                    "CUDA": "13.3.1",
+                    "PyTorch": "2.13.0a0",
+                    "NCCL": "2.30.7",
+                    "cuDNN": "9.24.0",
+                    "CUTLASS DSL": "4.5.2",
+                },
+                "packages_pending": False,
+            },
+            {
+                "family": "warpgrid",
+                "label": "WarpGrid",
+                "active": False,
+                "active_model": "",
+                "models": ["DeepSeek-V4.1-Flash", "Local-SingleNode-Model"],
+                "deployment": "native",
+                "engine_version": "v0.11.1",
+                "cuda_version": "13.0.3",
+                "cuda_note": "host toolkit",
+                "arch": "sm_121a",
+                "artifact": "~/.local/share/spark-guide-warpgrid/warpgrid",
+                "image_id": "v0.11.1",
+                "s2_image_id": "v0.11.1",
+                "nodes_sync": "match",
+                "packages": {
+                    "Engine": "WarpGrid v0.11.1",
+                    "CUDA": "13.0.3 (host /usr/local/cuda)",
+                    "nvcc": "13.0.88",
+                    "NCCL": "2.28.9",
+                    "rdma-core": "50.0",
+                },
+                "packages_pending": False,
+            },
+        ],
+        "drift": [],
+        "notes": [
+            {
+                "severity": "info",
+                "scope": "cuda_compat",
+                "message": "Container bundled/forward-compat CUDA > driver max 13.2: ds41-fast (13.5), TensorFold (13.3.1), PlusTen m5f (13.3.1)",
+            }
+        ],
+        "summary": {
+            "driver": "595.112.07",
+            "driver_cuda": "13.2",
+            "host_cuda": "13.0.3",
+            "nvcc": "13.0.88",
+            "dgx_os": "7.6.0",
+            "active_runtime": "vllm",
+            "active_label": "vLLM",
+            "active_engine_version": "0.14.0",
+            "active_cuda": "13.0.2",
+            "drift_count": 0,
+            "drift_summary": "",
+        },
+    }
+
+
 def make_synthetic_snap(rows: list[dict], step: int) -> dict:
     wave = math.sin(step * 0.24) * 5.2 + math.cos(step * 0.11) * 2.8
     live_tps = round(max(36.0, 56.2 + wave), 1)
@@ -220,7 +403,12 @@ def make_synthetic_snap(rows: list[dict], step: int) -> dict:
     r1 = round(max(42.0, 68.2 + math.sin(step * 0.22 + 0.08) * 8.1), 1)
     s1_t = round(66.5 + math.sin(step * 0.09) * 1.1, 1)
     s2_t = round(62.8 + math.cos(step * 0.08) * 1.0, 1)
+    c1_u = round(max(12.0, min(54.0, 29.0 + math.sin(step * 0.19) * 7.5 + math.cos(step * 0.09) * 3.2)), 1)
+    c2_u = round(max(8.0, min(42.0, 21.0 + math.cos(step * 0.17) * 5.5 + math.sin(step * 0.08) * 2.4)), 1)
+    c1_t = round(78.4 + math.sin(step * 0.11) * 2.1, 1)
+    c2_t = round(74.2 + math.cos(step * 0.10) * 1.8, 1)
     kv_tok = int(218_000 + math.sin(step * 0.12) * 9_500)
+    env_data = make_synthetic_env()
     return {
         "host": "spark-node1",
         "timestamp": "14:22:19",
@@ -229,6 +417,7 @@ def make_synthetic_snap(rows: list[dict], step: int) -> dict:
             "endpoint": "http://127.0.0.1:8000",
             "engine": "vllm",
             "model": "GLM-5.3-Flash",
+            "context_length": 750_000,
             "uptime_s": 11420 + step,
             "live_tps": live_tps,
             "decode_tps": 48.6,
@@ -263,6 +452,11 @@ def make_synthetic_snap(rows: list[dict], step: int) -> dict:
             "s1_throttled": False,
             "s2_throttled": False,
         },
+        "cpu": {"available": True, "util_pct": c1_u, "temp_c": c1_t, "cores": 20},
+        "cluster_cpu": {
+            "s1": {"available": True, "util_pct": c1_u, "temp_c": c1_t, "cores": 20},
+            "s2": {"available": True, "util_pct": c2_u, "temp_c": c2_t, "cores": 20},
+        },
         "memory": {
             "host": "spark-node1",
             "total_gib": 121.7,
@@ -292,6 +486,11 @@ def make_synthetic_snap(rows: list[dict], step: int) -> dict:
         },
         "queue_status": "All local model weights verified across Node 1 & Node 2.",
         "disk": {"free_tb": 1.94, "total_tb": 3.67, "used_pct": 47.1},
+        "cluster_disk": {
+            "s1": {"free_tb": 1.42, "total_tb": 3.67, "used_pct": 61.3},
+            "s2": {"free_tb": 1.94, "total_tb": 3.67, "used_pct": 47.1},
+        },
+        "env": env_data,
         "prompt_stats": {
             "avg_prompt_tok": 42_600,
             "avg_gen_tok": 6_400,
@@ -321,60 +520,9 @@ def make_synthetic_snap(rows: list[dict], step: int) -> dict:
     }
 
 
-def render_tui_overview(mod, rows: list[dict]) -> Path:
-    """Render synthetic Interactive SSH TUI overview PNG (docs/screenshots/tui-overview.png)."""
-    import io
+def _render_svg_to_png(svg: str, out_png: Path, target_w: int = 1520) -> Path:
     import re
     import shutil
-    from rich.console import Console
-    from rich.terminal_theme import TerminalTheme
-
-    state = mod.TuiState()
-    snap = None
-    for i in range(60):
-        snap = make_synthetic_snap(rows, i)
-        wg = snap["warpgrid"]
-        wg["live_tps"] = 64.1 if i == 59 else round(max(14.0, 44.0 + math.sin(i * 0.34) * 16.0 + math.cos(i * 0.17) * 6.0), 1)
-        u1 = 96.0 if i == 59 else round(max(32.0, min(99.0, 74.0 + math.sin(i * 0.31) * 20.0 + math.cos(i * 0.15) * 8.0)), 1)
-        snap["gpu"]["util_pct"] = u1
-        snap["cluster_gpu"]["s1"]["util_pct"] = u1
-        r0 = 72.0 if i == 59 else round(max(16.0, 48.0 + math.sin(i * 0.32) * 26.0 + math.cos(i * 0.13) * 10.0), 1)
-        snap["rdma"] = [
-            {"dev": "rocep1s0f0", "active": True, "rate": "100 Gb/s", "rx_mbs": round(r0 / 2, 1), "tx_mbs": round(r0 / 2, 1), "errors": 0},
-            {"dev": "roceP2p1s0f0", "active": True, "rate": "100 Gb/s", "rx_mbs": round(r0 / 2, 1), "tx_mbs": round(r0 / 2, 1), "errors": 0},
-        ]
-        state.record(snap)
-
-    width = 186
-    view = mod.build_rich_view(snap, state=state, width=width)
-    obsidian = TerminalTheme(
-        background=(10, 14, 20),
-        foreground=(226, 232, 240),
-        normal=[
-            (15, 23, 42),
-            (239, 68, 68),
-            (34, 197, 94),
-            (245, 158, 11),
-            (59, 130, 246),
-            (192, 132, 252),
-            (56, 189, 248),
-            (203, 213, 225),
-        ],
-        bright=[
-            (100, 116, 139),
-            (248, 113, 113),
-            (118, 185, 0),
-            (251, 191, 36),
-            (96, 165, 250),
-            (216, 180, 254),
-            (103, 232, 249),
-            (248, 250, 252),
-        ],
-    )
-    console = Console(file=io.StringIO(), record=True, width=width, height=44, force_terminal=True, color_system="truecolor")
-    console.print(view)
-    svg = console.export_svg(title="spark-telemetry  —  ssh user@spark-node1", theme=obsidian)
-    out_png = OUT_DIR / "tui-overview.png"
 
     chrome = shutil.which("google-chrome") or shutil.which("chromium")
     if chrome:
@@ -404,7 +552,6 @@ def render_tui_overview(mod, rows: list[dict]) -> Path:
             )
             from PIL import Image
             im = Image.open(raw_png)
-            target_w = 1520
             target_h = int(round(im.height * (target_w / im.width)))
             im.resize((target_w, target_h), Image.Resampling.LANCZOS).save(out_png, optimize=True)
     else:
@@ -414,9 +561,72 @@ def render_tui_overview(mod, rows: list[dict]) -> Path:
         with tempfile.TemporaryDirectory() as td:
             svg_path = Path(td) / "tui.svg"
             svg_path.write_text(svg, encoding="utf-8")
-            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(svg_path), 1520, -1, True)
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(svg_path), target_w, -1, True)
             pb.savev(str(out_png), "png", [], [])
     return out_png
+
+
+def render_tui_overview(mod, rows: list[dict]) -> tuple[Path, Path]:
+    """Render synthetic Interactive SSH TUI overview & [e] Stack/CUDA PNGs."""
+    import io
+    from rich.console import Console
+    from rich.terminal_theme import TerminalTheme
+
+    state = mod.TuiState()
+    snap = None
+    for i in range(60):
+        snap = make_synthetic_snap(rows, i)
+        wg = snap["warpgrid"]
+        wg["live_tps"] = 64.1 if i == 59 else round(max(14.0, 44.0 + math.sin(i * 0.34) * 16.0 + math.cos(i * 0.17) * 6.0), 1)
+        u1 = 96.0 if i == 59 else round(max(32.0, min(99.0, 74.0 + math.sin(i * 0.31) * 20.0 + math.cos(i * 0.15) * 8.0)), 1)
+        snap["gpu"]["util_pct"] = u1
+        snap["cluster_gpu"]["s1"]["util_pct"] = u1
+        r0 = 72.0 if i == 59 else round(max(16.0, 48.0 + math.sin(i * 0.32) * 26.0 + math.cos(i * 0.13) * 10.0), 1)
+        snap["rdma"] = [
+            {"dev": "rocep1s0f0", "active": True, "rate": "100 Gb/s", "rx_mbs": round(r0 / 2, 1), "tx_mbs": round(r0 / 2, 1), "errors": 0},
+            {"dev": "roceP2p1s0f0", "active": True, "rate": "100 Gb/s", "rx_mbs": round(r0 / 2, 1), "tx_mbs": round(r0 / 2, 1), "errors": 0},
+        ]
+        state.record(snap)
+
+    width = 186
+    obsidian = TerminalTheme(
+        background=(10, 14, 20),
+        foreground=(226, 232, 240),
+        normal=[
+            (15, 23, 42),
+            (239, 68, 68),
+            (34, 197, 94),
+            (245, 158, 11),
+            (59, 130, 246),
+            (192, 132, 252),
+            (56, 189, 248),
+            (203, 213, 225),
+        ],
+        bright=[
+            (100, 116, 139),
+            (248, 113, 113),
+            (118, 185, 0),
+            (251, 191, 36),
+            (96, 165, 250),
+            (216, 180, 254),
+            (103, 232, 249),
+            (248, 250, 252),
+        ],
+    )
+    view = mod.build_rich_view(snap, state=state, width=width, height=44)
+    console = Console(file=io.StringIO(), record=True, width=width, height=46, force_terminal=True, color_system="truecolor")
+    console.print(view)
+    svg = console.export_svg(title="spark-telemetry  —  ssh user@spark-node1", theme=obsidian)
+    out_main = _render_svg_to_png(svg, OUT_DIR / "tui-overview.png", target_w=1520)
+
+    state.env_data = snap["env"]
+    state.mode = "env"
+    env_view = mod.build_rich_view(snap, state=state, width=164, height=44)
+    console2 = Console(file=io.StringIO(), record=True, width=164, height=44, force_terminal=True, color_system="truecolor")
+    console2.print(env_view)
+    svg2 = console2.export_svg(title="spark-telemetry --env  —  Cluster Stack, CUDA & Model Runtimes", theme=obsidian)
+    out_env = _render_svg_to_png(svg2, OUT_DIR / "tui-stack-view.png", target_w=1520)
+    return out_main, out_env
 
 
 def main():
@@ -426,8 +636,8 @@ def main():
 
     rows = make_synthetic_rows()
     if "--tui-only" in sys.argv:
-        p = render_tui_overview(mod, rows)
-        print(f"Generated TUI screenshot: {p.name} ({p.stat().st_size:,} bytes)")
+        p1, p2 = render_tui_overview(mod, rows)
+        print(f"Generated TUI screenshots: {p1.name} ({p1.stat().st_size:,} bytes), {p2.name} ({p2.stat().st_size:,} bytes)")
         return
 
     render_tui_overview(mod, rows)
@@ -508,6 +718,17 @@ def main():
 
         QDialog.exec_ = grab_dlg
         win._on_row_clicked(0, 0)
+
+        # 4b. 3-Tab Cluster Stack, CUDA & Model Runtime Versions Dialog
+        def grab_stack_dlg(dlg):
+            dlg.show()
+            QApplication.processEvents()
+            dlg.grab().save(str(OUT_DIR / "stack-env-dialog.png"))
+            dlg.close()
+            return 0
+
+        QDialog.exec_ = grab_stack_dlg
+        win._on_open_stack()
         QDialog.exec_ = orig_exec_dlg
 
         # 5. Multi-page PDF Report Preview (Page 1 + Page 2 side-by-side)
