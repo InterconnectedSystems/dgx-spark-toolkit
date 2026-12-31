@@ -471,6 +471,25 @@ def _parse_prometheus(text: str) -> tuple[dict[str, float], dict[str, str]]:
     return metrics, runtime_info
 
 
+def _extract_context_length(item: dict) -> int:
+    if not isinstance(item, dict):
+        return 0
+    meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+    for raw in (
+        item.get("context_length"),
+        item.get("max_model_len"),
+        item.get("max_context_length"),
+        meta.get("n_ctx_train"),
+    ):
+        try:
+            val = int(raw or 0)
+            if val > 0:
+                return val
+        except Exception:
+            pass
+    return 0
+
+
 class TelemetryCollector:
     def __init__(self, explicit_url: str | None = None):
         self.explicit_url = explicit_url
@@ -479,7 +498,17 @@ class TelemetryCollector:
         self._prev_ib: dict[str, tuple[int, int, float]] = {}
         self._prev_kv_sample: tuple[float, float, float] | None = None  # (ts, kv_in_use, gen_total)
         self._cached_model: str = ""
+        self._cached_context_length: int = 0
         self._last_slow_ts: float = 0.0
+        self._peer_s1_gpu_ts: float = 0.0
+        self._peer_s1_gpu_cache: dict = {}
+        self._peer_s1_gpu_backoff_until: float = 0.0
+        self._peer_s1_disk_ts: float = 0.0
+        self._peer_s1_disk_cache: dict = {}
+        self._peer_s1_disk_backoff_until: float = 0.0
+        self._peer_s2_disk_ts: float = 0.0
+        self._peer_s2_disk_cache: dict = {}
+        self._peer_s2_disk_backoff_until: float = 0.0
         self._cached_services: dict[str, str] = {}
         self._cached_recent: list[dict] = []
         self._cached_disk: dict = {}
@@ -516,7 +545,7 @@ class TelemetryCollector:
                 pass
 
             got_models = False
-            if not got_metrics or self._cached_model in ("", "Offline") or (time.monotonic() - self._last_slow_ts) > 15:
+            if not got_metrics or self._cached_model in ("", "Offline") or self._cached_context_length <= 0 or (time.monotonic() - self._last_slow_ts) > 15:
                 try:
                     mreq = urllib.request.Request(f"{base}/v1/models", headers=headers)
                     with urllib.request.urlopen(mreq, timeout=1.0) as mr:
@@ -524,7 +553,14 @@ class TelemetryCollector:
                         items = mdata.get("data") or []
                         if items:
                             loaded_item = next((x for x in items if x.get("spark_state") == "loaded"), None)
-                            self._cached_model = (loaded_item or items[0]).get("id", self._cached_model)
+                            chosen = loaded_item or items[0]
+                            new_model = chosen.get("id", self._cached_model)
+                            ctx = _extract_context_length(chosen)
+                            if new_model != self._cached_model:
+                                self._cached_context_length = ctx
+                            elif ctx > 0:
+                                self._cached_context_length = ctx
+                            self._cached_model = new_model
                             got_models = True
                 except Exception:
                     pass
@@ -537,10 +573,11 @@ class TelemetryCollector:
                     "online": True,
                     "endpoint": base,
                     "model": self._cached_model or "Active Model",
+                    "context_length": self._cached_context_length,
                     "metrics": metrics,
                     "runtime": info,
                 }
-        return {"online": False, "endpoint": self.active_url or "none", "model": "Offline", "metrics": {}, "runtime": {}}
+        return {"online": False, "endpoint": self.active_url or "none", "model": "Offline", "context_length": 0, "metrics": {}, "runtime": {}}
 
     def _fetch_gpu(self) -> dict:
         try:
@@ -600,6 +637,109 @@ class TelemetryCollector:
         except Exception:
             pass
         return {"available": False}
+
+    def _fetch_peer_s1_gpu(self, s1_host: str) -> dict:
+        now = time.monotonic()
+        if self._peer_s1_gpu_cache and (now - self._peer_s1_gpu_ts) < 2.0:
+            return dict(self._peer_s1_gpu_cache)
+        if now < self._peer_s1_gpu_backoff_until:
+            return {}
+        target = os.environ.get("SPARK_NODE1_HOST", "").strip() or s1_host.strip()
+        if not target or target == self.hostname:
+            return {}
+        try:
+            out = subprocess.check_output(
+                [
+                    "ssh",
+                    "-o", "BatchMode=yes",
+                    "-o", "ConnectTimeout=1",
+                    target,
+                    "nvidia-smi --query-gpu=name,utilization.gpu,temperature.gpu,power.draw,clocks.gr,pstate --format=csv,noheader,nounits",
+                ],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+            ).strip()
+            if out:
+                parts = [p.strip() for p in out.splitlines()[0].split(",")]
+                def _f(idx: int) -> float:
+                    try:
+                        return float(parts[idx])
+                    except Exception:
+                        return 0.0
+                res = {
+                    "available": True,
+                    "name": parts[0] if len(parts) > 0 else "NVIDIA GPU",
+                    "util_pct": _f(1),
+                    "temp_c": _f(2),
+                    "power_w": _f(3),
+                    "clock_mhz": _f(4),
+                    "pstate": parts[5] if len(parts) > 5 else "?",
+                }
+                self._peer_s1_gpu_cache = res
+                self._peer_s1_gpu_ts = now
+                return dict(res)
+        except Exception:
+            pass
+        self._peer_s1_gpu_backoff_until = now + 15.0
+        return {}
+
+    def _fetch_peer_s1_disk(self, s1_host: str) -> dict:
+        now = time.monotonic()
+        if self._peer_s1_disk_cache and (now - self._peer_s1_disk_ts) < 30.0:
+            return dict(self._peer_s1_disk_cache)
+        if now < self._peer_s1_disk_backoff_until:
+            return {}
+        target = os.environ.get("SPARK_NODE1_HOST", "").strip() or s1_host.strip()
+        if not target or target == self.hostname:
+            return {}
+        py_cmd = (
+            "python3 -c 'import os,shutil,json; "
+            "p=os.path.expanduser(\"~/models\"); "
+            "du=shutil.disk_usage(p if os.path.exists(p) else os.path.expanduser(\"~\")); "
+            "tb=1024**4; "
+            "print(json.dumps({\"total_tb\":round(du.total/tb,2),\"used_tb\":round(du.used/tb,2),"
+            "\"free_tb\":round(du.free/tb,2),\"used_pct\":round(du.used/du.total*100,1) if du.total else 0.0}))'"
+        )
+        try:
+            out = subprocess.check_output(
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=1", target, py_cmd],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=2.5,
+            ).strip()
+            if out:
+                d = json.loads(out)
+                if isinstance(d, dict) and d.get("total_tb"):
+                    self._peer_s1_disk_cache = d
+                    self._peer_s1_disk_ts = now
+                    return dict(d)
+        except Exception:
+            pass
+        self._peer_s1_disk_backoff_until = now + 30.0
+        return {}
+
+    def _fetch_peer_s2_disk(self) -> dict:
+        now = time.monotonic()
+        if self._peer_s2_disk_cache and (now - self._peer_s2_disk_ts) < 15.0:
+            return dict(self._peer_s2_disk_cache)
+        if now < self._peer_s2_disk_backoff_until:
+            return {}
+        peer_url = os.environ.get("PEER_MEM_URL", "").strip()
+        if not peer_url or peer_url.lower() in ("none", "off", "disabled", "false", "0"):
+            self._peer_s2_disk_backoff_until = now + 60.0
+            return {}
+        try:
+            with urllib.request.urlopen(peer_url, timeout=0.8) as r:
+                d = json.loads(r.read().decode("utf-8")).get("disk") or {}
+                if isinstance(d, dict) and d.get("total_tb"):
+                    self._peer_s2_disk_cache = d
+                    self._peer_s2_disk_ts = now
+                    return dict(d)
+        except Exception:
+            pass
+        self._peer_s2_disk_backoff_until = now + 30.0
+        return {}
 
     def _fetch_mem(self) -> dict:
         gib = 1024 ** 3
@@ -691,6 +831,7 @@ class TelemetryCollector:
             "node_count": 1,
             "s1": None if is_node2 else local_mem,
             "s2": local_mem if is_node2 else None,
+            "s1_gpu": {},
             "s2_gpu": {},
             "combined": local_mem,
         }
@@ -1412,14 +1553,38 @@ class TelemetryCollector:
                 "kv_compression": round(m.get("warpgrid_kv_compression_ratio", 0.0), 1),
             }
 
+        ctx_len = int(wg.get("context_length") or 0)
+        if ctx_len <= 0:
+            gw_models = (self._cached_gateway.get("models") or []) if isinstance(self._cached_gateway, dict) else []
+            matched_m = next((x for x in gw_models if x.get("id") == engine_block["model"]), None)
+            if matched_m is None:
+                matched_m = next((x for x in gw_models if x.get("spark_state") == "loaded"), None)
+            if matched_m:
+                ctx_len = _extract_context_length(matched_m)
+        if ctx_len <= 0:
+            ctx_len = _extract_context_length(rt)
+        engine_block["context_length"] = ctx_len
+
         local_gpu = self._fetch_gpu()
-        s2_gpu = cluster_mem.get("s2_gpu") or {}
+        gw_s1_gpu = cluster_mem.get("s1_gpu") or {}
+        gw_s2_gpu = cluster_mem.get("s2_gpu") or {}
+        s1_host = str((cluster_mem.get("s1") or {}).get("host") or "").strip()
+        s2_host = str((cluster_mem.get("s2") or {}).get("host") or "").strip()
         node2_host = os.environ.get("SPARK_NODE2_HOST", "").strip()
-        if node2_host and self.hostname == node2_host and local_gpu.get("available"):
-            s1_gpu = {}
-            s2_gpu = local_gpu
+        is_node2 = (
+            (bool(s2_host) and self.hostname == s2_host)
+            or (bool(node2_host) and self.hostname == node2_host)
+        )
+        is_node1 = (not is_node2) and ((not s1_host) or self.hostname == s1_host)
+        if is_node2:
+            s1_gpu = gw_s1_gpu if gw_s1_gpu else self._fetch_peer_s1_gpu(s1_host)
+            s2_gpu = local_gpu if local_gpu.get("available") else gw_s2_gpu
+        elif is_node1:
+            s1_gpu = local_gpu if local_gpu.get("available") else gw_s1_gpu
+            s2_gpu = gw_s2_gpu
         else:
-            s1_gpu = local_gpu if local_gpu.get("available") else {}
+            s1_gpu = gw_s1_gpu if gw_s1_gpu else (local_gpu if local_gpu.get("available") else {})
+            s2_gpu = gw_s2_gpu
 
         p1 = float(s1_gpu.get("power_w", 0.0))
         p2 = float(s2_gpu.get("power_w", 0.0))
@@ -1438,6 +1603,36 @@ class TelemetryCollector:
             "tok_per_watt": tok_per_w,
             "s1_throttled": _is_throttled(s1_gpu),
             "s2_throttled": _is_throttled(s2_gpu),
+        }
+
+        gw_s1_disk = cluster_mem.get("s1_disk") or {}
+        gw_s2_disk = cluster_mem.get("s2_disk") or {}
+        if is_node2:
+            s1_disk = gw_s1_disk if gw_s1_disk else self._fetch_peer_s1_disk(s1_host)
+            s2_disk = self._cached_disk if self._cached_disk else gw_s2_disk
+        elif is_node1:
+            s1_disk = self._cached_disk if self._cached_disk else gw_s1_disk
+            s2_disk = gw_s2_disk if gw_s2_disk else (self._fetch_peer_s2_disk() if cluster_mem.get("s2") else {})
+        else:
+            s1_disk = gw_s1_disk if gw_s1_disk else self._cached_disk
+            s2_disk = gw_s2_disk
+        disk_nodes = [d for d in (s1_disk, s2_disk) if isinstance(d, dict) and d.get("total_tb")]
+        if disk_nodes:
+            dtot = round(sum(float(d.get("total_tb", 0.0)) for d in disk_nodes), 2)
+            dused = round(sum(float(d.get("used_tb", 0.0)) for d in disk_nodes), 2)
+            dfree = round(sum(float(d.get("free_tb", 0.0)) for d in disk_nodes), 2)
+            comb_disk = {
+                "total_tb": dtot,
+                "used_tb": dused,
+                "free_tb": dfree,
+                "used_pct": round((dused / dtot * 100.0) if dtot > 0 else 0.0, 1),
+            }
+        else:
+            comb_disk = dict(self._cached_disk)
+        cluster_disk = {
+            "s1": s1_disk,
+            "s2": s2_disk,
+            "combined": comb_disk,
         }
 
         # Fast 1s refresh of gateway /spark/recent during active generation so LIVE NOW banner stays smooth
@@ -1519,6 +1714,7 @@ class TelemetryCollector:
             "cluster_memory": cluster_mem,
             "rdma": self._fetch_rdma(),
             "disk": self._cached_disk,
+            "cluster_disk": cluster_disk,
             "services": dict(self._cached_services),
             "gateway": dict(self._cached_gateway),
             "queue_status": queue_status,
@@ -1654,11 +1850,16 @@ class TuiState:
             eff_tps = float(wg.get("decode_tps") or 0.0)
         self.tps_hist.append(eff_tps)
         cg = snap.get("cluster_gpu") or {}
-        s1g = cg.get("s1") or snap.get("gpu") or {}
+        s1g = cg.get("s1") or {}
         s2g = cg.get("s2") or {}
+        if not s1g and not s2g:
+            s1g = snap.get("gpu") or {}
         self.s1_util_hist.append(float(s1g.get("util_pct") or 0.0))
         self.s2_util_hist.append(float(s2g.get("util_pct") or 0.0))
-        self.power_hist.append(float(cg.get("total_power_w") or s1g.get("power_w") or 0.0))
+        tot_w = float(cg.get("total_power_w") or 0.0)
+        if tot_w <= 0.0:
+            tot_w = float(s1g.get("power_w") or 0.0) + float(s2g.get("power_w") or 0.0)
+        self.power_hist.append(tot_w)
         rdma_tot = sum(float(r.get("rx_mbs", 0.0)) + float(r.get("tx_mbs", 0.0)) for r in (snap.get("rdma") or []))
         self.rdma_hist.append(rdma_tot)
 
@@ -1775,7 +1976,7 @@ def _build_inspector_view(state: TuiState, width: int):
 
     meta.add_row(
         f"Prompt: [bold]{pr:,}[/] ([green]{ca:,} cached · {hit:.0f}%[/])\n"
-        f"Output: [bold bright_green]{gen:,}[/] tok ({rec.get('reasoning_chars', 0):,}r / {rec.get('output_chars', 0):,}c)",
+        f"Output: [bold bright_green]{gen:,}[/] tok ({rec.get('reasoning_chars', 0):,}r / {rec.get('output_chars', 0):,}c) · Total [bold cyan]{pr + gen:,}[/]",
         f"Decode: [bold bright_green]{float(rec.get('tps') or 0):.2f} tok/s[/] · TTFT [cyan]{ttft_s}[/]\n"
         f"Prefill: {float(rec.get('prefill_tps') or 0):.0f} t/s · E2E {float(rec.get('total_s') or 0):.2f}s",
         f"Turns: {rec.get('turns', 0)} ({rstr}) · Tools: {rec.get('tools', 0)} avail / {len(rec.get('tool_calls') or [])} called\n"
@@ -1920,10 +2121,12 @@ def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140)
 
     status_badge = "[bold bright_green]● ONLINE[/]" if wg["online"] else "[bold red]● OFFLINE[/]"
     rt = wg.get("runtime") or {}
-    rt_str = escape(f"{rt.get('weight_format', '')} · {rt.get('kv_format', '')}".strip(" ·"))
+    ctx_len = int(wg.get("context_length") or 0)
+    rt_parts = [rt.get("weight_format", ""), rt.get("kv_format", ""), f"{_fmt_ctx_short(ctx_len)} ctx" if ctx_len > 0 else ""]
+    rt_str = escape(" · ".join(p for p in rt_parts if p))
     paused_badge = "  [bold black on yellow] PAUSED [/]" if (state and state.paused) else ""
     leases = int(gw.get("active_leases") or 0)
-    gw_badge = f"  [dim]GW:{escape(str(gw.get('state', '?')))} L:{leases}[/]" if gw.get("online") else ""
+    gw_badge = f"  [dim]GW:{escape(str(gw.get('state', '?')))} L:{leases}[/]" if (gw.get("online") or gw.get("state")) else ""
 
     header = Text.from_markup(
         f"[bold bright_green]⚡ DGX SPARK TELEMETRY[/]   "
@@ -1947,11 +2150,19 @@ def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140)
             phase = escape(str(live_req.get("live_phase") or "streaming").upper())
             tool_s = f" · tool=[bold magenta]{escape(str(live_req['live_tool']))}[/]" if live_req.get("live_tool") else ""
             snip = escape(str(live_req.get("live_snippet") or live_req.get("prompt_topic") or "")[: max(30, width - 58)])
+            in_tok = int(live_req.get("prompt", 0))
+            out_tok = int(live_req.get("gen", 0))
+            live_ctx_tok = in_tok + out_tok
+            ctx_tag = (
+                f" · ctx=[bold cyan]{fmt_k(live_ctx_tok)}/{_fmt_ctx_short(ctx_len)}[/] ({live_ctx_tok / ctx_len * 100.0:.1f}%)"
+                if (ctx_len > 0 and live_ctx_tok > 0)
+                else ""
+            )
             live_line = (
                 f"[bold bright_cyan]▶ IN-FLIGHT [{phase}][/]{tool_s}  "
                 f"[white]{escape(str(live_req.get('model', wg['model'])))}[/]  "
-                f"in={int(live_req.get('prompt', 0)):,} ({int(live_req.get('cached', 0)):,} cached) · "
-                f"out=[bold bright_green]{int(live_req.get('gen', 0)):,}[/] · "
+                f"in={in_tok:,} ({int(live_req.get('cached', 0)):,} cached) · "
+                f"out=[bold bright_green]{out_tok:,}[/]{ctx_tag} · "
                 f"[bold]{wg['live_tps']:.1f} t/s[/] · {float(live_req.get('total_s') or 0):.1f}s\n"
                 f"[dim]{snip}[/]"
             )
@@ -1962,7 +2173,7 @@ def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140)
             )
         items.append(Panel(Text.from_markup(live_line), border_style="bright_cyan"))
 
-    # Column 1: Inference + Throughput sparkline + KV bar
+    # Column 1: Inference + Throughput sparkline + Context + KV bar
     tps_txt = f"[bold bright_green]{wg['decode_tps']:.2f} t/s[/]"
     if wg["live_tps"] > 0.5:
         tps_txt += f" [bold cyan](live {wg['live_tps']:.1f})[/]"
@@ -1972,12 +2183,21 @@ def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140)
         pk = max(state.tps_hist)
         sp = _sparkline(state.tps_hist, width=18 if compact else 22, max_val=max(pk, 10.0), ascii_mode=ascii_mode)
         tps_spark = f"\nTrend:    [bright_green]{sp}[/] [dim]pk {pk:.1f}[/]"
+    ctx_line = ""
+    if ctx_len > 0:
+        live_ctx_tok = (int(live_req.get("prompt") or 0) + int(live_req.get("gen") or 0)) if live_req else 0
+        if live_ctx_tok > 0:
+            ctx_pct = live_ctx_tok / ctx_len * 100.0
+            ctx_line = f"\nContext:  [bold]{fmt_k(live_ctx_tok)}[/] / [bold cyan]{_fmt_ctx_short(ctx_len)}[/] ({ctx_pct:.1f}%)"
+        else:
+            ctx_line = f"\nContext:  [bold cyan]{_fmt_ctx_short(ctx_len)}[/] max"
     kv_bar = _bar(wg["kv_pct"], width=12 if compact else 15, ascii_mode=ascii_mode, warn=75.0, crit=90.0)
     col1 = (
         f"Decode:   {tps_txt} [dim](ITL {wg.get('itl_ms', 0):.0f}ms{pf_txt})[/]"
         f"{tps_spark}\n"
         f"TTFT:     P50 [cyan]{wg['ttft_p50_ms']:.0f}ms[/] · Avg {wg['ttft_avg_ms']:.0f}ms · Q {wg.get('queue_wait_ms', 0):.1f}ms\n"
-        f"Slots:    [magenta]{wg['active_slots']}/{wg['max_slots']}[/] active · {wg['pending']} q · {wg['requests_total']} reqs ({wg.get('preemptions', 0)} pre)\n"
+        f"Slots:    [magenta]{wg['active_slots']}/{wg['max_slots']}[/] active · {wg['pending']} q · {wg['requests_total']} reqs ({wg.get('preemptions', 0)} pre)"
+        f"{ctx_line}\n"
         f"KV Pool:  {kv_bar} {wg['kv_pct']:.1f}% ({fmt_k(wg['kv_tokens'])}/{fmt_k(wg['kv_cap'])})"
     )
 
@@ -2007,35 +2227,51 @@ def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140)
     # Column 3: Dual-Spark GPU & Power
     cg = snap.get("cluster_gpu") or {}
     s1g, s2g = cg.get("s1") or {}, cg.get("s2") or {}
-    if gpu.get("available"):
-        s1_u = float(s1g.get("util_pct", gpu.get("util_pct", 0.0)))
-        s1_t = float(s1g.get("temp_c", gpu.get("temp_c", 0.0)))
-        s1_w = float(s1g.get("power_w", gpu.get("power_w", 0.0)))
-        s1_c = float(s1g.get("clock_mhz", gpu.get("clock_mhz", 0.0)))
-        t1_col = "green" if s1_t < 70 else ("yellow" if s1_t < 82 else "red")
-        th1 = " [bold red]THROTTLED[/]" if cg.get("s1_throttled") else ""
-        s2_line = ""
-        if "util_pct" in s2g:
+    has_s1 = ("util_pct" in s1g) or ("power_w" in s1g)
+    has_s2 = ("util_pct" in s2g) or ("power_w" in s2g)
+    if not has_s1 and not has_s2 and gpu.get("available"):
+        s1g = gpu
+        has_s1 = True
+    if has_s1 or has_s2:
+        gpu_lines = []
+        if has_s1:
+            s1_u = float(s1g.get("util_pct", 0.0))
+            s1_t = float(s1g.get("temp_c", 0.0))
+            s1_w = float(s1g.get("power_w", 0.0))
+            s1_c = float(s1g.get("clock_mhz", 0.0))
+            t1_col = "green" if s1_t < 70 else ("yellow" if s1_t < 82 else "red")
+            s1_clk = f" · {s1_c:.0f}MHz" if s1_c > 0 else ""
+            th1 = " [bold red]THROTTLED[/]" if cg.get("s1_throttled") else ""
+            gpu_lines.append(f"Node 1:   [bold]{s1_u:3.0f}%[/] · [{t1_col}]{s1_t:.0f}°C[/] · {s1_w:.1f}W{s1_clk}{th1}")
+        elif has_s2:
+            gpu_lines.append("Node 1:   [dim]waiting for gateway s1_gpu[/]")
+        if has_s2:
             t2 = float(s2g.get("temp_c", 0.0))
             t2_col = "green" if t2 < 70 else ("yellow" if t2 < 82 else "red")
             s2_clk = f" · {s2g['clock_mhz']:.0f}MHz" if s2g.get("clock_mhz") else ""
             th2 = " [bold red]THROTTLED[/]" if cg.get("s2_throttled") else ""
-            s2_line = f"Node 2:   [bold]{s2g['util_pct']:3.0f}%[/] · [{t2_col}]{t2:.0f}°C[/] · {s2g['power_w']:.1f}W{s2_clk}{th2}\n"
-        gpu_spark = ""
-        if state and len(state.s1_util_hist) >= 2:
-            sp1 = _sparkline(state.s1_util_hist, width=16 if compact else 20, max_val=100.0, ascii_mode=ascii_mode)
-            gpu_spark = f"\nUtil:     [cyan]{sp1}[/] [dim]N1 0-100%[/]"
-        col3 = (
-            f"Node 1:   [bold]{s1_u:3.0f}%[/] · [{t1_col}]{s1_t:.0f}°C[/] · {s1_w:.1f}W · {s1_c:.0f}MHz{th1}\n"
-            f"{s2_line}"
-            f"Cluster:  [bold yellow]{cg.get('total_power_w', s1_w):.1f} W[/] · [cyan]{cg.get('tok_per_watt', 0):.2f} tok/W[/]"
-            f"{gpu_spark}"
+            gpu_lines.append(f"Node 2:   [bold]{s2g.get('util_pct', 0.0):3.0f}%[/] · [{t2_col}]{t2:.0f}°C[/] · {float(s2g.get('power_w', 0.0)):.1f}W{s2_clk}{th2}")
+        tot_w = round(float(s1g.get("power_w", 0.0)) + float(s2g.get("power_w", 0.0)), 1)
+        if tot_w <= 0.0:
+            tot_w = float(cg.get("total_power_w", 0.0))
+        partial_note = " [dim](N2 only)[/]" if (has_s2 and not has_s1) else ""
+        gpu_lines.append(
+            f"Cluster:  [bold yellow]{tot_w:.1f} W[/]{partial_note} · [cyan]{cg.get('tok_per_watt', 0):.2f} tok/W[/]"
         )
+        if state:
+            hist = state.s1_util_hist if has_s1 else state.s2_util_hist
+            lbl = "N1" if has_s1 else "N2"
+            if len(hist) >= 2:
+                sp1 = _sparkline(hist, width=16 if compact else 20, max_val=100.0, ascii_mode=ascii_mode)
+                gpu_lines.append(f"Util:     [cyan]{sp1}[/] [dim]{lbl} 0-100%[/]")
+        col3 = "\n".join(gpu_lines)
     else:
         col3 = "GPU telemetry unavailable"
 
     # Column 4: Cluster Memory & Disk with visual bars
     dk = snap.get("disk") or {}
+    cd = snap.get("cluster_disk") or {}
+    s1d, s2d = cd.get("s1") or {}, cd.get("s2") or {}
     cm = snap.get("cluster_memory") or {}
     comb = cm.get("combined") or mem
     s1m, s2m = cm.get("s1"), cm.get("s2")
@@ -2054,10 +2290,15 @@ def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140)
             f"RAM:      {bm} {mem.get('used_gib', 0):.1f}/{mem.get('total_gib', 0):.1f} GiB ([green]{mem.get('avail_gib', 0):.1f}G free[/])\n"
             f"Swap:     {comb.get('swap_used_gib', 0):.1f}/{comb.get('swap_total_gib', 0):.1f} GiB ({comb.get('swap_pct', 0):.0f}%)\n"
         )
-    col4 = (
-        f"{ram_block}"
-        f"NVMe:     [bold]{dk.get('free_tb', 0):.2f} TB[/] free ({dk.get('used_pct', 0):.0f}% used)"
-    )
+    if s1d and s2d:
+        nvme_block = (
+            f"N1 NVMe:  [bold]{s1d.get('free_tb', 0):.2f} TB[/] free ({s1d.get('used_pct', 0):.0f}% used)\n"
+            f"N2 NVMe:  [bold]{s2d.get('free_tb', 0):.2f} TB[/] free ({s2d.get('used_pct', 0):.0f}% used)"
+        )
+    else:
+        one_d = s1d or s2d or dk
+        nvme_block = f"NVMe:     [bold]{one_d.get('free_tb', 0):.2f} TB[/] free ({one_d.get('used_pct', 0):.0f}% used)"
+    col4 = f"{ram_block}{nvme_block}"
 
     if compact:
         kpi_top = Table(expand=True, box=None, padding=(0, 1))
@@ -2924,8 +3165,10 @@ def run_gui(collector: TelemetryCollector, interval: float):
         wg = snap.get("warpgrid") or {}
         gpu = snap.get("gpu") or {}
         cg = snap.get("cluster_gpu") or {}
-        s1g = cg.get("s1") or gpu or {}
+        s1g = cg.get("s1") or {}
         s2g = cg.get("s2") or {}
+        if not s1g and not s2g and gpu.get("available"):
+            s1g = gpu
         mem = snap.get("memory") or {}
         cm = snap.get("cluster_memory") or {}
         comb = cm.get("combined") or mem
@@ -3007,10 +3250,12 @@ def run_gui(collector: TelemetryCollector, interval: float):
             kv_pct = float(wg.get("kv_pct") or 0.0)
             kv_used = int(wg.get("kv_tokens") or 0)
             kv_cap = int(wg.get("kv_cap") or 0)
+            ctx_len = int(wg.get("context_length") or 0)
             reqs = int(wg.get("requests_total") or 0)
             preempt = int(wg.get("preemptions") or 0)
+            ctx_note = f" Max context window: {_fmt_ctx_short(ctx_len)} tokens." if ctx_len > 0 else ""
             live_s = (
-                f"{act} of {mx} concurrent slot(s) busy right now. Short-term KV scratchpad is {kv_pct:.1f}% full "
+                f"{act} of {mx} concurrent slot(s) busy right now.{ctx_note} Short-term KV scratchpad is {kv_pct:.1f}% full "
                 f"({fmt_k(kv_used)} / {fmt_k(kv_cap)} tokens) across {reqs} completed requests with {preempt} preemptions."
             )
             return {
@@ -3057,7 +3302,9 @@ def run_gui(collector: TelemetryCollector, interval: float):
             }
 
         if key == "kpi_gpu":
-            tot_w = float(cg.get("total_power_w") or s1g.get("power_w") or 0.0)
+            tot_w = float(cg.get("total_power_w") or 0.0)
+            if tot_w <= 0.0:
+                tot_w = round(float(s1g.get("power_w") or 0.0) + float(s2g.get("power_w") or 0.0), 1)
             tpw = float(cg.get("tok_per_watt") or 0.0)
             s1_clk = float(s1g.get("clock_mhz") or 0.0)
             s2_clk = float(s2g.get("clock_mhz") or 0.0)
@@ -3071,10 +3318,15 @@ def run_gui(collector: TelemetryCollector, interval: float):
                 if throttled else
                 "Full boost clocks and cool temperatures — operating in its sweet spot."
             )
-            s2_part = f" · Spark 2: {s2_clk:.0f} MHz at {s2_t:.0f}°C ({s2_u:.0f}% load)" if s2g else ""
+            node_parts = []
+            if "util_pct" in s1g or "power_w" in s1g:
+                node_parts.append(f"Node 1: {s1_clk:.0f} MHz at {s1_t:.0f}°C ({s1_u:.0f}% load)")
+            if "util_pct" in s2g or "power_w" in s2g:
+                node_parts.append(f"Node 2: {s2_clk:.0f} MHz at {s2_t:.0f}°C ({s2_u:.0f}% load)")
+            nodes_s = (" · ".join(node_parts) + ". ") if node_parts else ""
             live_s = (
-                f"Drawing {tot_w:.0f}W combined ({tpw:.2f} tok/W). "
-                f"Spark 1: {s1_clk:.0f} MHz at {s1_t:.0f}°C ({s1_u:.0f}% load){s2_part}. {status_note}"
+                f"Drawing {tot_w:.1f}W combined ({tpw:.2f} tok/W). "
+                f"{nodes_s}{status_note}"
             )
             return {
                 "title": "Cluster GPUs & Power",
@@ -4357,7 +4609,8 @@ def run_gui(collector: TelemetryCollector, interval: float):
             self.lbl_idle.setText(idle_txt)
 
             rt = wg.get("runtime") or {}
-            rt_parts = [wg["model"], rt.get("weight_format", ""), rt.get("kv_format", "")]
+            ctx_len = int(wg.get("context_length") or 0)
+            rt_parts = [wg["model"], rt.get("weight_format", ""), rt.get("kv_format", ""), f"{_fmt_ctx_short(ctx_len)} ctx" if ctx_len > 0 else ""]
             self.lbl_model.setText(" · ".join(x for x in rt_parts if x))
             self.lbl_uptime.setText(f"Up {fmt_uptime(wg['uptime_s'])} · {s['timestamp']}")
 
@@ -4387,10 +4640,11 @@ def run_gui(collector: TelemetryCollector, interval: float):
 
             preempts = wg.get("preemptions", 0)
             pre_txt = f" · {preempts} pre" if wg.get("engine") == "vllm" else ""
+            ctx_sub = f"Ctx {_fmt_ctx_short(ctx_len)} · " if ctx_len > 0 else ""
             self.card_slots.set_alert("#f59e0b" if preempts > 0 else None)
             self.card_slots.set_data(
                 f"{wg['active_slots']}/{wg['max_slots']} slots",
-                f"KV {fmt_k(wg['kv_tokens'])}/{fmt_k(wg['kv_cap'])} ({wg['kv_pct']:.1f}%) · {wg['requests_total']}r{pre_txt}",
+                f"{ctx_sub}KV {fmt_k(wg['kv_tokens'])}/{fmt_k(wg['kv_cap'])} ({wg['kv_pct']:.1f}%) · {wg['requests_total']}r{pre_txt}",
                 pct=wg["kv_pct"],
             )
             ps = s.get("prompt_stats") or {}
@@ -4403,14 +4657,17 @@ def run_gui(collector: TelemetryCollector, interval: float):
             )
 
             # Prompt Analytics Strip above activity table
-            p_chips = [
+            p_chips = []
+            if ctx_len > 0:
+                p_chips.append(f"<span style='color:#c084fc;'><b>Max&nbsp;Ctx:</b>&nbsp;{_fmt_ctx_short(ctx_len)}</span>")
+            p_chips.extend([
                 f"<span style='color:#38bdf8;'><b>Avg&nbsp;In:</b>&nbsp;{fmt_k(ps.get('avg_prompt_tok', 0))}</span>",
                 f"<span style='color:#76b900;'><b>Avg&nbsp;Out:</b>&nbsp;{fmt_k(ps.get('avg_gen_tok', 0))}</span>",
                 f"<span style='color:#22c55e;'><b>Computed:</b>&nbsp;{fmt_k(ps.get('prompt_computed_tok', 0))}</span>",
                 f"<span style='color:#00d4ff;'><b>Cached:</b>&nbsp;{fmt_k(ps.get('prompt_cached_tok', 0))}"
                 + (f"&nbsp;(~{ps['prefill_saved_s']:.1f}s&nbsp;saved)" if ps.get("prefill_saved_s", 0) > 0.1 else "")
                 + "</span>",
-            ]
+            ])
             if ps.get("prefill_tps", 0) > 1 or ps.get("avg_prefill_s", 0) > 0:
                 p_chips.append(
                     f"<span style='color:#f59e0b;'><b>Prefill:</b>&nbsp;{fmt_k(int(ps.get('prefill_tps', 0)))}/s&nbsp;({ps.get('avg_prefill_s', 0):.2f}s)</span>"
@@ -4424,24 +4681,42 @@ def run_gui(collector: TelemetryCollector, interval: float):
 
             s1g = cg.get("s1") or {}
             s2g = cg.get("s2") or {}
+            has_s1 = ("util_pct" in s1g) or ("power_w" in s1g)
+            has_s2 = ("util_pct" in s2g) or ("power_w" in s2g)
+            if not has_s1 and not has_s2 and gpu.get("available"):
+                s1g = gpu
+                has_s1 = True
             throttled = bool(cg.get("s1_throttled") or cg.get("s2_throttled"))
-            total_w = float(cg.get("total_power_w", 0.0))
+            total_w = round(float(s1g.get("power_w", 0.0)) + float(s2g.get("power_w", 0.0)), 1)
+            if total_w <= 0.0:
+                total_w = float(cg.get("total_power_w", 0.0))
             tpw = float(cg.get("tok_per_watt", 0.0))
-            if s1g or s2g:
+            if has_s1 or has_s2:
                 self.card_gpu.set_alert("#ef4444" if throttled else None)
-                s1_clk = f"{s1g.get('clock_mhz', 0):.0f}" if s1g.get("clock_mhz") else "?"
-                s2_clk = f"{s2g.get('clock_mhz', 0):.0f}" if s2g.get("clock_mhz") else "?"
-                avg_util = (s1g.get("util_pct", 0.0) + s2g.get("util_pct", s1g.get("util_pct", 0.0))) / 2.0
+                sub_parts = []
+                utils = []
+                if has_s1:
+                    s1_clk = f"{s1g.get('clock_mhz', 0):.0f}MHz" if s1g.get("clock_mhz") else "?MHz"
+                    sub_parts.append(f"S1 {s1_clk} {s1g.get('temp_c', 0):.0f}°")
+                    utils.append(float(s1g.get("util_pct", 0.0)))
+                elif has_s2:
+                    sub_parts.append("S1 N/A")
+                if has_s2:
+                    s2_clk = f"{s2g.get('clock_mhz', 0):.0f}MHz" if s2g.get("clock_mhz") else "?MHz"
+                    sub_parts.append(f"S2 {s2_clk} {s2g.get('temp_c', 0):.0f}°")
+                    utils.append(float(s2g.get("util_pct", 0.0)))
+                avg_util = (sum(utils) / len(utils)) if utils else 0.0
+                partial_tag = " (N2)" if (has_s2 and not has_s1) else ""
                 if throttled:
                     self.card_gpu.set_data(
-                        f"THROTTLE · {total_w:.0f}W",
-                        f"S1 {s1_clk}MHz {s1g.get('temp_c', 0):.0f}° · S2 {s2_clk}MHz {s2g.get('temp_c', 0):.0f}°",
+                        f"THROTTLE · {total_w:.0f}W{partial_tag}",
+                        " · ".join(sub_parts),
                         pct=avg_util,
                     )
                 else:
                     self.card_gpu.set_data(
-                        f"{total_w:.0f}W · {tpw:.2f} t/W",
-                        f"S1 {s1_clk}MHz {s1g.get('temp_c', 0):.0f}° · S2 {s2_clk}MHz {s2g.get('temp_c', 0):.0f}°",
+                        f"{total_w:.1f}W{partial_tag} · {tpw:.2f} t/W",
+                        " · ".join(sub_parts),
                         pct=avg_util,
                     )
             else:
@@ -4456,8 +4731,8 @@ def run_gui(collector: TelemetryCollector, interval: float):
                     f"Free {comb.get('avail_gib', 0):.1f}G (S1 {s1m['avail_gib']:.1f} · S2 {s2m['avail_gib']:.1f}) · Swp {comb.get('swap_used_gib', 0):.1f}G",
                     pct=comb.get("used_pct", 0),
                 )
-                s1_gstr = f"  GPU {s1g['util_pct']:.0f}% {s1g['temp_c']:.0f}°C {s1g['power_w']:.0f}W" if "util_pct" in s1g else ""
-                s2_gstr = f"  GPU {s2g['util_pct']:.0f}% {s2g['temp_c']:.0f}°C {s2g['power_w']:.0f}W" if "util_pct" in s2g else ""
+                s1_gstr = f"  GPU {s1g['util_pct']:.0f}% {s1g['temp_c']:.0f}°C {s1g['power_w']:.0f}W" if has_s1 else ""
+                s2_gstr = f"  GPU {s2g['util_pct']:.0f}% {s2g['temp_c']:.0f}°C {s2g['power_w']:.0f}W" if has_s2 else ""
                 self.lbl_nodes_mem.setText(
                     f"S1: {s1m['used_gib']:5.1f}/{s1m['total_gib']:.1f}G ({s1m['avail_gib']:4.1f}G free){s1_gstr}\n"
                     f"S2: {s2m['used_gib']:5.1f}/{s2m['total_gib']:.1f}G ({s2m['avail_gib']:4.1f}G free){s2_gstr}"
@@ -4475,10 +4750,10 @@ def run_gui(collector: TelemetryCollector, interval: float):
             # Graphs
             self.g_tps.push([wg["live_tps"], wg["decode_tps"]])
             self.g_gpu.push([
-                float(s1g.get("util_pct", gpu.get("util_pct", 0.0))),
-                float(s2g.get("util_pct", 0.0)),
-                float(s1g.get("temp_c", gpu.get("temp_c", 0.0))),
-                float(s2g.get("temp_c", 0.0)),
+                float(s1g.get("util_pct", 0.0)) if has_s1 else 0.0,
+                float(s2g.get("util_pct", 0.0)) if has_s2 else 0.0,
+                float(s1g.get("temp_c", 0.0)) if has_s1 else 0.0,
+                float(s2g.get("temp_c", 0.0)) if has_s2 else 0.0,
             ])
             r0 = (rdma[0]["rx_mbs"] + rdma[0]["tx_mbs"]) if len(rdma) > 0 else 0.0
             r1 = (rdma[1]["rx_mbs"] + rdma[1]["tx_mbs"]) if len(rdma) > 1 else 0.0
@@ -4503,9 +4778,18 @@ def run_gui(collector: TelemetryCollector, interval: float):
 
             self.lbl_queue.setText(f"Queue: {s['queue_status'] or 'Idle / No local queue status'}")
             dk = s.get("disk") or {}
-            self.lbl_disk.setText(
-                f"NVMe Storage: {dk.get('free_tb', 0):.2f} TB free of {dk.get('total_tb', 0):.2f} TB ({dk.get('used_pct', 0):.0f}% used)  ·  Endpoint: {wg['endpoint']}"
-            )
+            cd = s.get("cluster_disk") or {}
+            s1d, s2d = cd.get("s1") or {}, cd.get("s2") or {}
+            if s1d and s2d:
+                self.lbl_disk.setText(
+                    f"NVMe: N1 {s1d.get('free_tb', 0):.2f}/{s1d.get('total_tb', 0):.2f} TB free ({s1d.get('used_pct', 0):.0f}%) · "
+                    f"N2 {s2d.get('free_tb', 0):.2f}/{s2d.get('total_tb', 0):.2f} TB free ({s2d.get('used_pct', 0):.0f}%)  ·  Endpoint: {wg['endpoint']}"
+                )
+            else:
+                one_d = s1d or s2d or dk
+                self.lbl_disk.setText(
+                    f"NVMe Storage: {one_d.get('free_tb', 0):.2f} TB free of {one_d.get('total_tb', 0):.2f} TB ({one_d.get('used_pct', 0):.0f}% used)  ·  Endpoint: {wg['endpoint']}"
+                )
 
             # Update LIVE NOW activity banner (shows exact phase + rolling thought/tool/answer snippet)
             streaming_rec = next((r for r in s["recent"] if r.get("finish") == "streaming"), None)
@@ -4515,18 +4799,20 @@ def run_gui(collector: TelemetryCollector, interval: float):
                 snip = streaming_rec.get("live_snippet") or streaming_rec.get("prompt_topic") or ""
                 el = float(streaming_rec.get("total_s") or 0.0)
                 gen_n = int(streaming_rec.get("gen") or 0)
+                live_ctx_tok = int(streaming_rec.get("prompt") or 0) + gen_n
+                ctx_badge = f" · ctx {fmt_k(live_ctx_tok)}/{_fmt_ctx_short(ctx_len)}" if (ctx_len > 0 and live_ctx_tok > 0) else ""
                 if ph == "prefilling":
-                    accent, bg, badge = "#f59e0b", "#1e160a", f"● PREFILLING ({el:.1f}s)"
+                    accent, bg, badge = "#f59e0b", "#1e160a", f"● PREFILLING ({el:.1f}s{ctx_badge})"
                     txt = f"Prompt: {streaming_rec.get('prompt_topic') or snip}"
                 elif ph == "tool_call":
                     tname = streaming_rec.get("live_tool") or "tool"
-                    accent, bg, badge = "#c084fc", "#1c1029", f"● CALLING {tname}"
+                    accent, bg, badge = "#c084fc", "#1c1029", f"● CALLING {tname}{ctx_badge}"
                     txt = snip or "(streaming arguments…)"
                 elif ph == "writing":
-                    accent, bg, badge = "#76b900", "#0f1e12", f"● WRITING ({gen_n} tok · {el:.0f}s)"
+                    accent, bg, badge = "#76b900", "#0f1e12", f"● WRITING ({gen_n} tok · {el:.0f}s{ctx_badge})"
                     txt = snip
                 else:
-                    accent, bg, badge = "#00d4ff", "#0c1b29", f"● THINKING ({gen_n} tok · {el:.0f}s)"
+                    accent, bg, badge = "#00d4ff", "#0c1b29", f"● THINKING ({gen_n} tok · {el:.0f}s{ctx_badge})"
                     txt = snip
                 if len(txt) > 120:
                     txt = txt[:117] + "…"

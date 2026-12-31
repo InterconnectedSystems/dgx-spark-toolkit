@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
 
@@ -104,6 +105,22 @@ def read_gpu() -> dict:
         return {}
 
 
+def read_disk() -> dict:
+    try:
+        p = Path.home() / "models"
+        du = shutil.disk_usage(p if p.exists() else Path.home())
+        tot, used, free = du.total, du.used, du.free
+        tb = 1024 ** 4
+        return {
+            "total_tb": round(tot / tb, 2),
+            "used_tb": round(used / tb, 2),
+            "free_tb": round(free / tb, 2),
+            "used_pct": round((used / tot * 100.0) if tot else 0.0, 1),
+        }
+    except Exception:
+        return {}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -113,7 +130,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
             return
-        payload = json.dumps({"memory": read_mem(), "gpu": read_gpu()}).encode("utf-8")
+        payload = json.dumps({"memory": read_mem(), "gpu": read_gpu(), "disk": read_disk()}).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))

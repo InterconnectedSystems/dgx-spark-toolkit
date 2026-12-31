@@ -179,11 +179,90 @@ def _read_local_mem() -> dict:
     }
 
 
+_LOCAL_GPU_CACHE: tuple[float, dict] = (0.0, {})
+_LOCAL_GPU_LOCK = threading.Lock()
+
+
+def _read_local_gpu() -> dict:
+    global _LOCAL_GPU_CACHE
+    now = time.monotonic()
+    with _LOCAL_GPU_LOCK:
+        ts, cached = _LOCAL_GPU_CACHE
+        if cached and (now - ts) < 0.5:
+            return dict(cached)
+    gpu: dict = {}
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,utilization.gpu,temperature.gpu,power.draw,clocks.gr,pstate",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+        ).strip()
+        if out:
+            parts = [p.strip() for p in out.splitlines()[0].split(",")]
+            def _f(idx: int) -> float:
+                try:
+                    return float(parts[idx])
+                except Exception:
+                    return 0.0
+            gpu = {
+                "available": True,
+                "name": parts[0] if len(parts) > 0 else "NVIDIA GPU",
+                "util_pct": _f(1),
+                "temp_c": _f(2),
+                "power_w": _f(3),
+                "clock_mhz": _f(4),
+                "pstate": parts[5] if len(parts) > 5 else "?",
+            }
+    except Exception:
+        gpu = {}
+    with _LOCAL_GPU_LOCK:
+        _LOCAL_GPU_CACHE = (now, dict(gpu))
+    return gpu
+
+
+_LOCAL_DISK_CACHE: tuple[float, dict] = (0.0, {})
+_LOCAL_DISK_LOCK = threading.Lock()
+
+
+def _read_local_disk() -> dict:
+    global _LOCAL_DISK_CACHE
+    now = time.monotonic()
+    with _LOCAL_DISK_LOCK:
+        ts, cached = _LOCAL_DISK_CACHE
+        if cached and (now - ts) < 10.0:
+            return dict(cached)
+    disk: dict = {}
+    try:
+        import shutil as _shutil
+        models_dir = os.path.expanduser("~/models")
+        target = models_dir if os.path.exists(models_dir) else os.path.expanduser("~")
+        du = _shutil.disk_usage(target)
+        tot, used, free = du.total, du.used, du.free
+        tb = 1024 ** 4
+        disk = {
+            "total_tb": round(tot / tb, 2),
+            "used_tb": round(used / tb, 2),
+            "free_tb": round(free / tb, 2),
+            "used_pct": round((used / tot * 100.0) if tot else 0.0, 1),
+        }
+    except Exception:
+        disk = {}
+    with _LOCAL_DISK_LOCK:
+        _LOCAL_DISK_CACHE = (now, dict(disk))
+    return disk
+
+
 def _collect_cluster_mem() -> dict:
     global _PEER_MEM_BACKOFF_UNTIL
     s1 = _read_local_mem()
     s2 = None
     s2_gpu = {}
+    s2_disk = {}
     peer_url = os.environ.get("PEER_MEM_URL", PEER_MEM_URL).strip()
     skip_peer = (not peer_url) or (peer_url.lower() in ("none", "off", "disabled", "false", "0"))
     now = time.monotonic()
@@ -193,6 +272,7 @@ def _collect_cluster_mem() -> dict:
                 d = json.loads(r.read().decode("utf-8"))
                 s2 = d.get("memory")
                 s2_gpu = d.get("gpu") or {}
+                s2_disk = d.get("disk") or {}
         except Exception:
             s2 = None
             _PEER_MEM_BACKOFF_UNTIL = now + _PEER_MEM_BACKOFF_S
@@ -207,7 +287,10 @@ def _collect_cluster_mem() -> dict:
         "node_count": len(nodes),
         "s1": s1,
         "s2": s2,
+        "s1_gpu": _read_local_gpu(),
         "s2_gpu": s2_gpu,
+        "s1_disk": _read_local_disk(),
+        "s2_disk": s2_disk,
         "combined": {
             "total_gib": tot,
             "used_gib": used,
