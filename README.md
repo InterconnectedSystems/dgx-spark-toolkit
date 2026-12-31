@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-76b900.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-38bdf8.svg)](https://www.python.org/)
-[![Release ZIP](https://img.shields.io/badge/Release-v1.1.2%20ZIP-a855f7.svg)](https://github.com/InterconnectedSystems/dgx-spark-toolkit/releases/latest)
+[![Release ZIP](https://img.shields.io/badge/Release-v1.2.0%20ZIP-a855f7.svg)](https://github.com/InterconnectedSystems/dgx-spark-toolkit/releases/latest)
 
 ![DGX Spark Cluster Telemetry & Control Deck — Desktop GUI](docs/screenshots/dashboard-overview.png)
 *Desktop GUI (`spark-telemetry --gui`) — dark-obsidian PyQt5 dashboard with real-time graphs, `? Learn` mode, Request Inspector, and PDF export.*
@@ -21,7 +21,7 @@
 ### Quick Install
 
 ```bash
-unzip dgx-spark-toolkit-v1.1.2.zip && cd dgx-spark-toolkit
+unzip dgx-spark-toolkit-v1.2.0.zip && cd dgx-spark-toolkit
 bash install.sh                                         # Guided all-in-one install (telemetry, gateway, diagnostics)
 # Non-interactive single-node:  bash install.sh --yes
 # Dual-node cluster (+ peer):   bash install.sh --peer user@10.77.0.2
@@ -29,7 +29,15 @@ bash install.sh                                         # Guided all-in-one inst
 
 ---
 
-## What's New in `v1.1.2`
+## What's New in `v1.2.0`
+
+- **Cluster CUDA, NVIDIA Driver & Per-Model Package Telemetry (TUI & GUI):**
+  - New shared `telemetry/spark_env.py` prober + authenticated `GET /spark/env` gateway endpoint and peer `/mem` `env` block expose live **NVIDIA driver**, **Driver Max CUDA**, **Host CUDA SDK (`nvcc` / `cudart`)**, **DGX OS / Kernel**, **Docker / Container Toolkit**, **RDMA (`rdma-core`)**, and **per-model runtime stacks** (`ds41-fast`, `TensorFold`, `PlusTen m5f`, `WarpGrid`, `vLLM`, and custom/external runtimes) with key libraries (`PyTorch`, `NCCL`, `cuDNN`, `cuBLAS`, `TensorRT`, `Triton`, `FlashInfer`, `b12x`, `CUTLASS DSL`, `GDRCopy`, `OpenMPI`, `DOCA`, `Transformers`, `Safetensors`, plus `TensorFlow` if installed).
+  - **Interactive TUI:** Always-visible `Stack:` summary line in the Services panel (with amber `⚠ DRIFT` badge on Node 1 vs. Node 2 mismatch), responsive **`[e]` Stack/CUDA** overlay (`[r]` force refresh), one-shot **`spark-telemetry --env`** CLI flag, and full `"env"` block in `--json`.
+  - **PyQt5 Desktop GUI:** Clickable bottom-left `Stack:` summary line, top-bar **`Stack`** button opening a 3-tab **`StackEnvDialog`** (*Model Runtimes & Packages*, *Cluster Nodes N1 vs N2*, *Raw Env JSON*) with async refresh and JSON copy, updated `? Learn` popover, and Stack/CUDA metadata in PDF exports.
+  - **Zero-Interference Probing:** Docker image Python package inspection is strictly gated on cluster idle (`active_leases == 0` and not switching), runs one probe at a time (`--network=none --read-only --cpus=1 --memory=512m --pids-limit=64`, no `--gpus`), and caches permanently per Docker image SHA-256.
+
+### Highlights from `v1.1.2`
 
 - **Total Context Display (TUI & GUI):** `spark-telemetry` now extracts active model `context_length` / `max_model_len` from `/v1/models`, `spark-gateway`, and engine runtime metadata and renders it across the TUI header (`1.05M ctx`), a dedicated `Context:` line in **Inference & KV** (`<active> / <max>` or `<max> max`), the `▶ IN-FLIGHT` banner, Request Inspector, and the PyQt5 GUI (**Model header**, **Slots & KV card**, **Prompt Analytics strip**, **LIVE NOW badge**, and `? Learn` popover).
 - **Accurate Dual-Node Cluster Wattage & GPU Telemetry:** `spark-gateway` now exposes cached Node 1 GPU metrics (`s1_gpu`) in `/spark/cluster-mem`. Running `spark-telemetry` from Node 2 or a remote workstation over SSH now displays true Node 1 + Node 2 GPU stats and combined cluster wattage (never duplicating Node 2 onto Node 1), fixes single-node GPU utilization averaging in the GUI, and includes a throttled DAC SSH fallback when connected to an un-restarted gateway.
@@ -145,7 +153,7 @@ Clicking **`PDF`** in the header freezes both the dashboard layout and every ful
 
 ```bash
 # Option A — Download & extract the release ZIP
-unzip dgx-spark-toolkit-v1.1.2.zip && cd dgx-spark-toolkit
+unzip dgx-spark-toolkit-v1.2.0.zip && cd dgx-spark-toolkit
 
 # Option B — Clone via Git
 git clone https://github.com/InterconnectedSystems/dgx-spark-toolkit.git && cd dgx-spark-toolkit
@@ -195,7 +203,7 @@ You do **not** need our specific model list or default ports (`:4000`, `:8000`) 
 
 ## Archive Layout & Tool Summary
 
-Download the ready-to-use release archive from the [Latest GitHub Release](https://github.com/InterconnectedSystems/dgx-spark-toolkit/releases/latest) or [`dist/dgx-spark-toolkit-v1.1.2.zip`](dist/dgx-spark-toolkit-v1.1.2.zip) (with SHA-256 verification in [`dist/dgx-spark-toolkit-v1.1.2.zip.sha256`](dist/dgx-spark-toolkit-v1.1.2.zip.sha256)), or clone this repository.
+Download the ready-to-use release archive from the [Latest GitHub Release](https://github.com/InterconnectedSystems/dgx-spark-toolkit/releases/latest) or [`dist/dgx-spark-toolkit-v1.2.0.zip`](dist/dgx-spark-toolkit-v1.2.0.zip) (with SHA-256 verification in [`dist/dgx-spark-toolkit-v1.2.0.zip.sha256`](dist/dgx-spark-toolkit-v1.2.0.zip.sha256)), or clone this repository.
 
 ```text
 dgx-spark-toolkit/
@@ -230,7 +238,7 @@ dgx-spark-toolkit/
 ├── docs/screenshots/                  # Synthetic showcase screenshots
 └── scripts/                           # Repo maintenance & audit utilities
     ├── render-showcase.py             # Reproduces all 6 synthetic screenshots offscreen
-    ├── build-release-zip.sh           # Rebuilds dist/dgx-spark-toolkit-v1.1.2.zip + .sha256
+    ├── build-release-zip.sh           # Rebuilds dist/dgx-spark-toolkit-v1.2.0.zip + .sha256
     ├── test-install.sh                # Isolated offline verification suite for install.sh
     └── pii-audit.sh                   # Automated zero-PII & secret scanner for repo & ZIP
 ```
