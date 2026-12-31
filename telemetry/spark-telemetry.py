@@ -511,12 +511,17 @@ class TelemetryCollector:
         self._peer_s1_gpu_ts: float = 0.0
         self._peer_s1_gpu_cache: dict = {}
         self._peer_s1_gpu_backoff_until: float = 0.0
+        self._peer_s1_cpu_cache: dict = {}
+        self._peer_s1_cpu_tracker = _spark_env.CpuUsageTracker() if _spark_env is not None else None
         self._peer_s1_disk_ts: float = 0.0
         self._peer_s1_disk_cache: dict = {}
         self._peer_s1_disk_backoff_until: float = 0.0
         self._peer_s2_disk_ts: float = 0.0
         self._peer_s2_disk_cache: dict = {}
         self._peer_s2_disk_backoff_until: float = 0.0
+        self._peer_s2_cpu_ts: float = 0.0
+        self._peer_s2_cpu_cache: dict = {}
+        self._peer_s2_cpu_backoff_until: float = 0.0
         self._cached_services: dict[str, str] = {}
         self._cached_recent: list[dict] = []
         self._cached_disk: dict = {}
@@ -704,36 +709,27 @@ class TelemetryCollector:
             pass
         return {"available": False}
 
-    def _fetch_peer_s1_gpu(self, s1_host: str) -> dict:
-        now = time.monotonic()
-        if self._peer_s1_gpu_cache and (now - self._peer_s1_gpu_ts) < 2.0:
-            return dict(self._peer_s1_gpu_cache)
-        if now < self._peer_s1_gpu_backoff_until:
-            return {}
-        target = os.environ.get("SPARK_NODE1_HOST", "").strip() or s1_host.strip()
-        if not target or target == self.hostname:
-            return {}
-        try:
-            out = subprocess.check_output(
-                [
-                    "ssh",
-                    "-o", "BatchMode=yes",
-                    "-o", "ConnectTimeout=1",
-                    target,
-                    "nvidia-smi --query-gpu=name,utilization.gpu,temperature.gpu,power.draw,clocks.gr,pstate --format=csv,noheader,nounits",
-                ],
-                text=True,
-                stderr=subprocess.DEVNULL,
-                timeout=2.0,
-            ).strip()
-            if out:
-                parts = [p.strip() for p in out.splitlines()[0].split(",")]
-                def _f(idx: int) -> float:
-                    try:
-                        return float(parts[idx])
-                    except Exception:
-                        return 0.0
-                res = {
+    @staticmethod
+    def _parse_peer_s1_vitals(out: str, cpu_tracker=None) -> tuple[dict, dict]:
+        gpu_res: dict = {}
+        cpu_res: dict = {}
+        if not out:
+            return gpu_res, cpu_res
+        if "---CPU---" in out:
+            gpu_part, cpu_part = out.split("---CPU---", 1)
+        else:
+            gpu_part, cpu_part = out, ""
+
+        gpu_lines = [ln.strip() for ln in gpu_part.splitlines() if ln.strip()]
+        if gpu_lines:
+            parts = [p.strip() for p in gpu_lines[0].split(",")]
+            def _f(idx: int) -> float:
+                try:
+                    return float(parts[idx])
+                except Exception:
+                    return 0.0
+            if len(parts) >= 4:
+                gpu_res = {
                     "available": True,
                     "name": parts[0] if len(parts) > 0 else "NVIDIA GPU",
                     "util_pct": _f(1),
@@ -742,12 +738,106 @@ class TelemetryCollector:
                     "clock_mhz": _f(4),
                     "pstate": parts[5] if len(parts) > 5 else "?",
                 }
-                self._peer_s1_gpu_cache = res
+
+        cpu_lines = [ln.strip() for ln in cpu_part.splitlines() if ln.strip()]
+        if cpu_lines:
+            util_pct = None
+            temps: list[float] = []
+            for ln in cpu_lines:
+                if ln.startswith("cpu ") and cpu_tracker is not None:
+                    util_pct = cpu_tracker.sample_pct(ln)
+                else:
+                    try:
+                        v = float(ln)
+                        c = (v / 1000.0) if v > 200.0 else v
+                        if 0.0 < c < 140.0:
+                            temps.append(c)
+                    except ValueError:
+                        pass
+            temp_c = round(max(temps), 1) if temps else None
+            if util_pct is not None or temp_c is not None:
+                cpu_res = {
+                    "available": True,
+                    "util_pct": float(util_pct) if util_pct is not None else 0.0,
+                    "temp_c": float(temp_c) if temp_c is not None else 0.0,
+                    "_need_delta": util_pct is None,
+                }
+        return gpu_res, cpu_res
+
+    def _fetch_peer_s1_vitals(self, s1_host: str) -> tuple[dict, dict]:
+        now = time.monotonic()
+        need_delta = bool(self._peer_s1_cpu_cache.get("_need_delta"))
+        if self._peer_s1_gpu_cache and not need_delta and (now - self._peer_s1_gpu_ts) < 2.0:
+            return dict(self._peer_s1_gpu_cache), dict(self._peer_s1_cpu_cache)
+        if now < self._peer_s1_gpu_backoff_until:
+            return {}, {}
+        target = os.environ.get("SPARK_NODE1_HOST", "").strip() or s1_host.strip()
+        if not target or target == self.hostname:
+            return {}, {}
+        remote_cmd = (
+            "nvidia-smi --query-gpu=name,utilization.gpu,temperature.gpu,power.draw,clocks.gr,pstate "
+            "--format=csv,noheader,nounits; echo '---CPU---'; head -n 1 /proc/stat; "
+            "for z in /sys/class/thermal/thermal_zone*; do "
+            "p=$(cat \"$z/device/path\" \"$z/device/firmware_node/path\" 2>/dev/null | head -n 1); "
+            "t=$(cat \"$z/type\" 2>/dev/null); "
+            "case \"$p:$t\" in *TS0P:*|*TS0E:*|*TS1P:*|*TS1E:*|*:x86_pkg_temp|*:cpu-thermal|*:cpu_thermal) cat \"$z/temp\" 2>/dev/null ;; esac; "
+            "done"
+        )
+        try:
+            out = subprocess.check_output(
+                [
+                    "ssh",
+                    "-o", "BatchMode=yes",
+                    "-o", "ConnectTimeout=1",
+                    target,
+                    remote_cmd,
+                ],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+            ).strip()
+            gpu_res, cpu_res = self._parse_peer_s1_vitals(out, self._peer_s1_cpu_tracker)
+            if gpu_res or cpu_res:
+                if gpu_res:
+                    self._peer_s1_gpu_cache = gpu_res
+                if cpu_res:
+                    self._peer_s1_cpu_cache = cpu_res
                 self._peer_s1_gpu_ts = now
-                return dict(res)
+                return dict(self._peer_s1_gpu_cache), dict(self._peer_s1_cpu_cache)
         except Exception:
             pass
         self._peer_s1_gpu_backoff_until = now + 15.0
+        return {}, {}
+
+    def _fetch_peer_s1_gpu(self, s1_host: str) -> dict:
+        gpu_res, _ = self._fetch_peer_s1_vitals(s1_host)
+        return gpu_res
+
+    def _fetch_peer_s2_cpu(self) -> dict:
+        now = time.monotonic()
+        if self._peer_s2_cpu_cache and (now - self._peer_s2_cpu_ts) < 1.0:
+            return dict(self._peer_s2_cpu_cache)
+        if now < self._peer_s2_cpu_backoff_until:
+            return {}
+        peer_url = os.environ.get("PEER_MEM_URL", "http://10.77.0.2:4001/mem").strip()
+        if not peer_url or peer_url.lower() in ("none", "off", "disabled", "false", "0"):
+            self._peer_s2_cpu_backoff_until = now + 60.0
+            return {}
+        try:
+            with urllib.request.urlopen(peer_url, timeout=0.8) as r:
+                payload = json.loads(r.read().decode("utf-8"))
+                c = payload.get("cpu") or {}
+                d = payload.get("disk") or {}
+                if isinstance(d, dict) and d.get("total_tb"):
+                    self._peer_s2_disk_cache = d
+                    self._peer_s2_disk_ts = now
+                if isinstance(c, dict) and (c.get("available") or ("temp_c" in c)):
+                    self._peer_s2_cpu_cache = c
+                    self._peer_s2_cpu_ts = now
+                    return dict(c)
+        except Exception:
+            pass
+        self._peer_s2_cpu_backoff_until = now + 15.0
         return {}
 
     def _fetch_peer_s1_disk(self, s1_host: str) -> dict:
@@ -1630,6 +1720,12 @@ class TelemetryCollector:
         if ctx_len <= 0:
             ctx_len = _extract_context_length(rt)
         engine_block["context_length"] = ctx_len
+        engine_block["uptime_s"] = _resolve_engine_uptime(
+            float(engine_block.get("uptime_s") or 0.0),
+            bool(engine_block.get("online")),
+            m,
+            self._cached_gateway,
+        )
 
         local_gpu = self._fetch_gpu()
         gw_s1_gpu = cluster_mem.get("s1_gpu") or {}
@@ -1642,8 +1738,17 @@ class TelemetryCollector:
             or (bool(node2_host) and self.hostname == node2_host)
         )
         is_node1 = (not is_node2) and ((not s1_host) or self.hostname == s1_host)
+        gw_s1_cpu = cluster_mem.get("s1_cpu") or {}
+        gw_s2_cpu = cluster_mem.get("s2_cpu") or {}
+        s1_cpu_peer: dict = {}
         if is_node2:
-            s1_gpu = gw_s1_gpu if gw_s1_gpu else self._fetch_peer_s1_gpu(s1_host)
+            if gw_s1_gpu and gw_s1_cpu:
+                s1_gpu = gw_s1_gpu
+                s1_cpu_peer = gw_s1_cpu
+            else:
+                p_gpu, p_cpu = self._fetch_peer_s1_vitals(s1_host)
+                s1_gpu = gw_s1_gpu if gw_s1_gpu else p_gpu
+                s1_cpu_peer = gw_s1_cpu if gw_s1_cpu else p_cpu
             s2_gpu = local_gpu if local_gpu.get("available") else gw_s2_gpu
         elif is_node1:
             s1_gpu = local_gpu if local_gpu.get("available") else gw_s1_gpu
@@ -1672,14 +1777,12 @@ class TelemetryCollector:
         }
 
         local_cpu = self._fetch_cpu()
-        gw_s1_cpu = cluster_mem.get("s1_cpu") or {}
-        gw_s2_cpu = cluster_mem.get("s2_cpu") or {}
         if is_node2:
-            s1_cpu = gw_s1_cpu
+            s1_cpu = {k: v for k, v in s1_cpu_peer.items() if k != "_need_delta"}
             s2_cpu = local_cpu if local_cpu.get("available") else gw_s2_cpu
         elif is_node1:
             s1_cpu = local_cpu if local_cpu.get("available") else gw_s1_cpu
-            s2_cpu = gw_s2_cpu
+            s2_cpu = gw_s2_cpu if gw_s2_cpu else (self._fetch_peer_s2_cpu() if cluster_mem.get("s2") else {})
         else:
             s1_cpu = gw_s1_cpu if gw_s1_cpu else (local_cpu if local_cpu.get("available") else {})
             s2_cpu = gw_s2_cpu
@@ -1811,7 +1914,31 @@ class TelemetryCollector:
         }
 
 
+def _resolve_engine_uptime(
+    raw_uptime_s: float,
+    online: bool,
+    metrics: dict,
+    gateway: dict | None,
+    now_ts: float | None = None,
+) -> float:
+    if not online:
+        return 0.0
+    if raw_uptime_s and raw_uptime_s > 0.0:
+        return float(raw_uptime_s)
+    now = time.time() if now_ts is None else float(now_ts)
+    proc_start = float((metrics or {}).get("process_start_time_seconds", 0.0) or 0.0)
+    if proc_start > 1e9:
+        return max(1.0, now - proc_start)
+    if isinstance(gateway, dict) and gateway.get("state") == "loaded":
+        trans_ts = float(gateway.get("last_transition_ts", 0.0) or 0.0)
+        if trans_ts > 1e9:
+            return max(1.0, now - trans_ts)
+    return 0.0
+
+
 def fmt_uptime(sec: float) -> str:
+    if sec is None or sec <= 0:
+        return "--"
     s = int(sec)
     h, rem = divmod(s, 3600)
     m, sec2 = divmod(rem, 60)
@@ -1925,8 +2052,8 @@ def _format_env_oneliner(env: dict | None, cluster_mem: dict | None = None) -> t
 class TuiState:
     """Holds rolling sparkline history, interactive selection, Request Inspector, Stack & spark-switch state."""
 
-    def __init__(self, compact: bool = False, ascii_mode: bool = False):
-        self.compact_override: bool | None = True if compact else None
+    def __init__(self, compact: bool = True, ascii_mode: bool = False):
+        self.compact_override: bool | None = bool(compact)
         self.ascii_mode: bool = ascii_mode
         self.paused: bool = False
         self.mode: str = "main"  # "main" | "inspect" | "switch" | "env"
@@ -2460,7 +2587,7 @@ def _build_env_view(snap: dict, state: TuiState | None = None, width: int = 140)
     return Group(*items)
 
 
-def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140, height: int = 45):
+def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140, height: int = 45, compact_default: bool = True):
     from rich.console import Group
     from rich.markup import escape
     from rich.panel import Panel
@@ -2479,7 +2606,7 @@ def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140,
     compact = (
         state.compact_override
         if (state is not None and state.compact_override is not None)
-        else (width < 114)
+        else (compact_default or (width < 114))
     )
 
     wg = snap["warpgrid"]
@@ -2836,7 +2963,7 @@ def _read_key_nonblock(fd: int, timeout: float) -> str | None:
     return b.decode("utf-8", errors="ignore")
 
 
-def run_cli(collector: TelemetryCollector, once: bool, interval: float, compact: bool = False, ascii_mode: bool = False, env_only: bool = False):
+def run_cli(collector: TelemetryCollector, once: bool, interval: float, compact: bool = True, ascii_mode: bool = False, env_only: bool = False):
     try:
         from rich.console import Console
         from rich.live import Live
@@ -2862,7 +2989,7 @@ def run_cli(collector: TelemetryCollector, once: bool, interval: float, compact:
         snap = collector.sample()
         st = TuiState(compact=compact, ascii_mode=ascii_mode)
         st.record(snap)
-        console.print(build_rich_view(snap, state=None, width=console.size.width, height=console.size.height))
+        console.print(build_rich_view(snap, state=None, width=console.size.width, height=console.size.height, compact_default=compact))
         return
 
     state = TuiState(compact=compact, ascii_mode=ascii_mode)
@@ -3732,9 +3859,15 @@ def run_gui(collector: TelemetryCollector, interval: float):
             )
             node_parts = []
             if "util_pct" in s1g or "power_w" in s1g:
-                node_parts.append(f"Node 1: {s1_clk:.0f} MHz at {s1_t:.0f}°C ({s1_u:.0f}% load)")
+                node_parts.append(f"Node 1 GPU: {s1_clk:.0f} MHz at {s1_t:.0f}°C ({s1_u:.0f}%)")
             if "util_pct" in s2g or "power_w" in s2g:
-                node_parts.append(f"Node 2: {s2_clk:.0f} MHz at {s2_t:.0f}°C ({s2_u:.0f}% load)")
+                node_parts.append(f"Node 2 GPU: {s2_clk:.0f} MHz at {s2_t:.0f}°C ({s2_u:.0f}%)")
+            cc = snap.get("cluster_cpu") or {}
+            s1c, s2c = cc.get("s1") or {}, cc.get("s2") or {}
+            if s1c.get("available") or s1c.get("temp_c", 0) > 0:
+                node_parts.append(f"N1 CPU: {float(s1c.get('util_pct', 0)):.0f}% at {float(s1c.get('temp_c', 0)):.0f}°C")
+            if s2c.get("available") or s2c.get("temp_c", 0) > 0:
+                node_parts.append(f"N2 CPU: {float(s2c.get('util_pct', 0)):.0f}% at {float(s2c.get('temp_c', 0)):.0f}°C")
             nodes_s = (" · ".join(node_parts) + ". ") if node_parts else ""
             live_s = (
                 f"Drawing {tot_w:.1f}W combined ({tpw:.2f} tok/W). "
@@ -4157,7 +4290,7 @@ def run_gui(collector: TelemetryCollector, interval: float):
 
             obs_max = max((max(vis[i]) for i in active_idx if vis[i]), default=1.0)
             if self.fixed_max is not None:
-                ymax = max(self.fixed_max, obs_max * 1.05)
+                ymax = self.fixed_max if obs_max <= self.fixed_max else obs_max * 1.05
             else:
                 ymax = max(5.0, obs_max * 1.22)
 
@@ -5589,9 +5722,9 @@ def run_gui(collector: TelemetryCollector, interval: float):
                 if has_c1 and has_c2 and (s1c.get("temp_c", 0) > 0 or s2c.get("temp_c", 0) > 0):
                     sub_parts.append(f"CPU {s1c.get('temp_c', 0):.0f}°/{s2c.get('temp_c', 0):.0f}°")
                 elif has_c1 and s1c.get("temp_c", 0) > 0:
-                    sub_parts.append(f"CPU {s1c.get('util_pct', 0):.0f}% {s1c.get('temp_c', 0):.0f}°")
+                    sub_parts.append(f"N1 CPU {s1c.get('util_pct', 0):.0f}% {s1c.get('temp_c', 0):.0f}°")
                 elif has_c2 and s2c.get("temp_c", 0) > 0:
-                    sub_parts.append(f"CPU {s2c.get('util_pct', 0):.0f}% {s2c.get('temp_c', 0):.0f}°")
+                    sub_parts.append(f"N2 CPU {s2c.get('util_pct', 0):.0f}% {s2c.get('temp_c', 0):.0f}°")
                 avg_util = (sum(utils) / len(utils)) if utils else 0.0
                 partial_tag = " (N2)" if (has_s2 and not has_s1) else ""
                 if throttled:
@@ -5815,7 +5948,8 @@ def main():
     p.add_argument("--interval", type=float, default=1.0, help="Refresh interval in seconds (default: 1.0)")
     p.add_argument("--url", type=str, default=None, help="Explicit inference backend/metrics URL (auto-discovers local ports if omitted)")
     p.add_argument("--gateway-url", type=str, default=None, help="Explicit spark-gateway URL (overrides SPARK_GATEWAY_URL / cluster.env)")
-    p.add_argument("--compact", action="store_true", help="Force compact 2-column TUI layout for split SSH panes")
+    p.add_argument("--compact", action="store_true", help="Start TUI in compact 2-column layout (default)")
+    p.add_argument("--full", action="store_true", help="Start TUI in wide 4-column full layout instead of default compact mode")
     p.add_argument("--ascii", action="store_true", help="Use ASCII bars/sparklines instead of Unicode blocks")
     args = p.parse_args()
 
@@ -5830,7 +5964,8 @@ def main():
     elif args.gui:
         run_gui(collector, max(0.5, args.interval))
     else:
-        run_cli(collector, once=args.once, interval=max(0.5, args.interval), compact=args.compact, ascii_mode=args.ascii, env_only=args.env)
+        compact_start = True if args.compact else (not args.full)
+        run_cli(collector, once=args.once, interval=max(0.5, args.interval), compact=compact_start, ascii_mode=args.ascii, env_only=args.env)
 
 
 if __name__ == "__main__":

@@ -572,7 +572,7 @@ def render_tui_overview(mod, rows: list[dict]) -> tuple[Path, Path]:
     from rich.console import Console
     from rich.terminal_theme import TerminalTheme
 
-    state = mod.TuiState()
+    state = mod.TuiState(compact=False)
     snap = None
     for i in range(60):
         snap = make_synthetic_snap(rows, i)

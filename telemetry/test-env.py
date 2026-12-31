@@ -254,7 +254,26 @@ def test_cpu_tracker_and_temp_reader():
 
     live_cpu = spark_env.read_local_cpu(spark_env.CpuUsageTracker())
     assert isinstance(live_cpu, dict) and "available" in live_cpu
-    print("PASS 8: CpuUsageTracker delta math & zero-subprocess temp reader")
+
+    tel = _load_telemetry_module()
+    tr2 = spark_env.CpuUsageTracker()
+    sample_out1 = "NVIDIA GB10, 91, 68, 47.0, 2496, P0\n---CPU---\ncpu  100 0 100 800 0 0 0 0 0 0\n68000\n85200\n"
+    sample_out2 = "NVIDIA GB10, 92, 69, 47.5, 2496, P0\n---CPU---\ncpu  250 0 200 1550 0 0 0 0 0 0\n68100\n85600\n"
+    g1, c1 = tel.TelemetryCollector._parse_peer_s1_vitals(sample_out1, tr2)
+    assert g1["util_pct"] == 91.0 and c1["temp_c"] == 85.2 and c1["_need_delta"] is True
+    g2, c2 = tel.TelemetryCollector._parse_peer_s1_vitals(sample_out2, tr2)
+    assert g2["util_pct"] == 92.0 and c2["util_pct"] == 25.0 and c2["temp_c"] == 85.6 and c2["_need_delta"] is False
+    assert tel.TuiState().compact_override is True
+    assert tel.TuiState(compact=False).compact_override is False
+    now_ts = 1_800_000_000.0
+    assert tel._resolve_engine_uptime(123.0, True, {}, {"state": "loaded", "last_transition_ts": now_ts - 999}, now_ts=now_ts) == 123.0
+    assert tel._resolve_engine_uptime(0.0, True, {"process_start_time_seconds": now_ts - 450}, {}, now_ts=now_ts) == 450.0
+    assert tel._resolve_engine_uptime(0.0, True, {}, {"state": "loaded", "last_transition_ts": now_ts - 3665}, now_ts=now_ts) == 3665.0
+    assert tel._resolve_engine_uptime(0.0, True, {}, {"state": "unloaded", "last_transition_ts": now_ts - 3665}, now_ts=now_ts) == 0.0
+    assert tel._resolve_engine_uptime(50.0, False, {}, {"state": "loaded", "last_transition_ts": now_ts - 3665}, now_ts=now_ts) == 0.0
+    assert tel.fmt_uptime(0.0) == "--"
+    assert tel.fmt_uptime(3665.0) == "01h 01m 05s"
+    print("PASS 8: CpuUsageTracker, peer S1 vitals parser, uptime resolver, and default compact TUI verified")
 
 
 def main():

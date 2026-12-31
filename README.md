@@ -41,7 +41,8 @@ bash install.sh                                         # Guided all-in-one inst
   - Pure kernel `/proc/stat` + pre-discovered sysfs thermal reads (~0.12 ms/poll, zero subprocesses, zero extra dependencies, zero extra HTTP/SSH calls) piggybacked onto `/mem` and `/spark/cluster-mem` (`s1_cpu` / `s2_cpu`).
   - Automatically targets GB10 ACPI CPU cluster zones (`TS0P`, `TS0E`, `TS1P`, `TS1E`, separate from `TGPU`/`TUNC`) with automatic fallback to `coretemp`, `k10temp`, `zenpower`, `cpu_thermal`, `x86_pkg_temp`, and `acpitz` on non-GB10 Linux hosts.
   - **GUI:** Overlays `Node 1` & `Node 2` CPU % and CPU °C as **dashed curves** directly onto the existing `0–100` **Dual-Node GB10 GPU / CPU & Thermals** graph (solid = GPU, dashed = CPU, clean 2-row legend, plus a 1-click **`All | GPU | CPU`** filter button), alongside per-node `CPU XX% YY°C` in the Node Health panel and top GPU/Compute KPI subtitle.
-  - **TUI:** Adds a crisp, color-coded `CPUs: N1 XX% YY°C · N2 XX% YY°C` readout in Cluster Overview.
+  - **TUI:** Adds a crisp, color-coded `CPUs: N1 XX% YY°C · N2 XX% YY°C` readout in Cluster Overview, with automatic peer fallback so both nodes appear even before a gateway restart.
+- **Compact-by-Default TUI (`--full` & `[c]` toggle) + Accurate Model Uptime:** Starts in clean 2-column Compact mode (`--full` launches wide 4-column, `[c]` toggles live), and resolves model uptime uniformly across WarpGrid, vLLM, TensorFold, `ds41-fast`, PlusTen, llama.cpp, and SGLang using engine metrics, `process_start_time_seconds`, or `spark-gateway` `last_transition_ts` (showing `Up --` when offline).
 - **Always-Visible `htop`-Style Bottom Key Legend (TUI):** Markup-safe keycap badges along the bottom of every TUI screen (`main`, `env`, `switch`, `inspect`, and `--once`) with height-aware Recent Requests row capping so the key legend never clips off-screen.
 - **Refreshed Overview & Stack/CUDA Showcase Screenshots:** Updated `dashboard-overview.png` and `tui-overview.png` plus new `stack-env-dialog.png` and `tui-stack-view.png` generated offscreen via `scripts/render-showcase.py`.
 
@@ -106,8 +107,8 @@ A universal, cross-engine **Interactive SSH TUI (Rich)** and **Desktop GUI (PyQt
 Run `spark-telemetry` directly in any SSH terminal (including Windows Terminal / PowerShell over SSH alongside a coding agent):
 
 ```bash
-spark-telemetry                                    # Interactive SSH TUI (auto-discovers local ports)
-spark-telemetry --compact                          # Force compact 2-column layout for split panes
+spark-telemetry                                    # Interactive SSH TUI (compact 2-column default)
+spark-telemetry --full                             # Start in wide 4-column layout (or press [c] live)
 spark-telemetry --ascii                            # Pure ASCII bars/sparklines (for basic terminals)
 spark-telemetry --url http://127.0.0.1:8080        # Point directly at a custom backend port
 spark-telemetry --gateway-url http://127.0.0.1:4100 # Point at a custom spark-gateway port
@@ -119,7 +120,8 @@ spark-telemetry --json                             # Machine-readable JSON snaps
 - **`↑` / `↓` (or `j` / `k`)** — Select a row in Recent Inference Requests (or scroll inside Inspector / select a model in Switcher).
 - **`Enter` (or `i`)** — Open the **Request Inspector** for the selected request (full prompt, tool calls, reasoning trace, output, and token/cache stats).
 - **`m`** — Open the built-in **`spark-switch` Model Manager** overlay (`Enter` to non-interruptively switch models, `u` to unload GPU RAM, `r` to refresh, `Esc`/`m` to return).
-- **`c`** — Toggle between Full 4-column and Compact 2-column layout.
+- **`e`** — Open the **Cluster Stack, CUDA & Model Runtime Versions** overlay (`r` to refresh, `Esc`/`e` to return).
+- **`c`** — Toggle between Compact 2-column (default) and Full 4-column layout.
 - **`p`** — Pause / resume live sampling.
 - **`r`** — Force immediate refresh.
 - **`q`** — Quit cleanly.
