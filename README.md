@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-76b900.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-38bdf8.svg)](https://www.python.org/)
-[![Release ZIP](https://img.shields.io/badge/Release-v1.3.0%20ZIP-a855f7.svg)](https://github.com/InterconnectedSystems/dgx-spark-toolkit/releases/latest)
+[![Release ZIP](https://img.shields.io/badge/Release-v1.4.0%20ZIP-a855f7.svg)](https://github.com/InterconnectedSystems/dgx-spark-toolkit/releases/latest)
 
 ![DGX Spark Cluster Telemetry & Control Deck — Desktop GUI](docs/screenshots/dashboard-overview.png)
 *Desktop GUI (`spark-telemetry --gui`) — dark-obsidian PyQt5 dashboard with overlaid GPU (solid) & CPU (dashed) load/thermal curves (`All | GPU | CPU` toggle), Stack/CUDA inspector, `? Learn` mode, Request Inspector, and PDF export.*
@@ -27,7 +27,7 @@
 ### Quick Install
 
 ```bash
-unzip dgx-spark-toolkit-v1.3.0.zip && cd dgx-spark-toolkit
+unzip dgx-spark-toolkit-v1.4.0.zip && cd dgx-spark-toolkit
 bash install.sh                                         # Guided all-in-one install (telemetry, gateway, diagnostics)
 # Non-interactive single-node:  bash install.sh --yes
 # Dual-node cluster (+ peer):   bash install.sh --peer user@10.77.0.2
@@ -35,7 +35,15 @@ bash install.sh                                         # Guided all-in-one inst
 
 ---
 
-## What's New in `v1.3.0`
+## What's New in `v1.4.0`
+
+- **GUI-Identical Multi-Page PDF Export from the SSH TUI (`[s]` Save PDF & `--pdf`):**
+  - Adds a green **`s` Save PDF** keycap button to the TUI bottom key legend (keeping **`p` Pause** intact). Pressing **`s`** freezes the current telemetry snapshot, rolling 2×2 graph history (up to 5 minutes), and gateway request traces, then renders the **exact same dark-obsidian multi-page PDF as the PyQt5 GUI** (Page 1 full dashboard + graphs, Page 2+ expanded inference & tool-call rows) in an isolated headless `QT_QPA_PLATFORM=offscreen` subprocess — working cleanly over plain SSH without an X11/Wayland display.
+  - Saves immediately to `~/Downloads/spark-telemetry-<model>-<timestamp>.pdf` with a live TUI status banner showing progress and the saved path.
+  - Adds one-shot headless CLI export: `spark-telemetry --pdf [PATH]`.
+- **PDF Header & Footer Elision Polish:** Prevents long `Stack:` CUDA version lines from overlapping page numbers or section titles on both GUI and TUI PDF exports.
+
+### Previous Highlights (`v1.3.0`)
 
 - **Zero-Overhead Per-Node CPU Utilization & Die Temperature (TUI & GUI):**
   - Pure kernel `/proc/stat` + pre-discovered sysfs thermal reads (~0.12 ms/poll, zero subprocesses, zero extra dependencies, zero extra HTTP/SSH calls) piggybacked onto `/mem` and `/spark/cluster-mem` (`s1_cpu` / `s2_cpu`).
@@ -113,6 +121,7 @@ spark-telemetry --ascii                            # Pure ASCII bars/sparklines 
 spark-telemetry --url http://127.0.0.1:8080        # Point directly at a custom backend port
 spark-telemetry --gateway-url http://127.0.0.1:4100 # Point at a custom spark-gateway port
 spark-telemetry --once                             # Single static snapshot
+spark-telemetry --pdf                              # Headless GUI-style multi-page PDF snapshot (optional PATH)
 spark-telemetry --json                             # Machine-readable JSON snapshot
 ```
 
@@ -121,6 +130,7 @@ spark-telemetry --json                             # Machine-readable JSON snaps
 - **`Enter` (or `i`)** — Open the **Request Inspector** for the selected request (full prompt, tool calls, reasoning trace, output, and token/cache stats).
 - **`m`** — Open the built-in **`spark-switch` Model Manager** overlay (`Enter` to non-interruptively switch models, `u` to unload GPU RAM, `r` to refresh, `Esc`/`m` to return).
 - **`e`** — Open the **Cluster Stack, CUDA & Model Runtime Versions** overlay (`r` to refresh, `Esc`/`e` to return).
+- **`s`** — **Save PDF** — export the GUI-identical multi-page PDF report headlessly to `~/Downloads/spark-telemetry-<model>-<timestamp>.pdf`.
 - **`c`** — Toggle between Compact 2-column (default) and Full 4-column layout.
 - **`p`** — Pause / resume live sampling.
 - **`r`** — Force immediate refresh.
@@ -171,7 +181,7 @@ Clicking **`PDF`** in the header freezes both the dashboard layout and every ful
 
 ```bash
 # Option A — Download & extract the release ZIP
-unzip dgx-spark-toolkit-v1.3.0.zip && cd dgx-spark-toolkit
+unzip dgx-spark-toolkit-v1.4.0.zip && cd dgx-spark-toolkit
 
 # Option B — Clone via Git
 git clone https://github.com/InterconnectedSystems/dgx-spark-toolkit.git && cd dgx-spark-toolkit
@@ -221,7 +231,7 @@ You do **not** need our specific model list or default ports (`:4000`, `:8000`) 
 
 ## Archive Layout & Tool Summary
 
-Download the ready-to-use release archive from the [Latest GitHub Release](https://github.com/InterconnectedSystems/dgx-spark-toolkit/releases/latest) or [`dist/dgx-spark-toolkit-v1.3.0.zip`](dist/dgx-spark-toolkit-v1.3.0.zip) (with SHA-256 verification in [`dist/dgx-spark-toolkit-v1.3.0.zip.sha256`](dist/dgx-spark-toolkit-v1.3.0.zip.sha256)), or clone this repository.
+Download the ready-to-use release archive from the [Latest GitHub Release](https://github.com/InterconnectedSystems/dgx-spark-toolkit/releases/latest) or [`dist/dgx-spark-toolkit-v1.4.0.zip`](dist/dgx-spark-toolkit-v1.4.0.zip) (with SHA-256 verification in [`dist/dgx-spark-toolkit-v1.4.0.zip.sha256`](dist/dgx-spark-toolkit-v1.4.0.zip.sha256)), or clone this repository.
 
 ```text
 dgx-spark-toolkit/
@@ -256,7 +266,7 @@ dgx-spark-toolkit/
 ├── docs/screenshots/                  # Synthetic showcase screenshots
 └── scripts/                           # Repo maintenance & audit utilities
     ├── render-showcase.py             # Reproduces all 8 synthetic screenshots offscreen
-    ├── build-release-zip.sh           # Rebuilds dist/dgx-spark-toolkit-v1.3.0.zip + .sha256
+    ├── build-release-zip.sh           # Rebuilds dist/dgx-spark-toolkit-v1.4.0.zip + .sha256
     ├── test-install.sh                # Isolated offline verification suite for install.sh
     └── pii-audit.sh                   # Automated zero-PII & secret scanner for repo & ZIP
 ```

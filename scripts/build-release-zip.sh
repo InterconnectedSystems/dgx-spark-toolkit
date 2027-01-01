@@ -4,7 +4,7 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-v1.3.0}"
+VERSION="${1:-v1.4.0}"
 OUT_DIR="${REPO_DIR}/dist"
 ARCHIVE_NAME="dgx-spark-toolkit-${VERSION}.zip"
 ARCHIVE_PATH="${OUT_DIR}/${ARCHIVE_NAME}"

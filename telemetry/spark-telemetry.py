@@ -11,6 +11,7 @@ Usage:
   spark-telemetry            # Live Rich terminal dashboard (default in terminal)
   spark-telemetry --once     # One-shot terminal summary
   spark-telemetry --json     # JSON snapshot
+  spark-telemetry --pdf      # Headless GUI-style multi-page PDF snapshot
   spark-telemetry --gui      # Launch PyQt5 desktop GUI with live graphs
 """
 from __future__ import annotations
@@ -2049,6 +2050,156 @@ def _format_env_oneliner(env: dict | None, cluster_mem: dict | None = None) -> t
     return (" · ".join(parts), drift_cnt)
 
 
+def _extract_graph_points(snap: dict) -> dict[str, list[float]]:
+    """Compute the 4 GUI graph series vectors from a telemetry snapshot (shared by TUI & GUI)."""
+    wg = snap.get("warpgrid") or {}
+    gpu = snap.get("gpu") or {}
+    cg = snap.get("cluster_gpu") or {}
+    s1g = cg.get("s1") or {}
+    s2g = cg.get("s2") or {}
+    has_s1 = ("util_pct" in s1g) or ("power_w" in s1g)
+    has_s2 = ("util_pct" in s2g) or ("power_w" in s2g)
+    if not has_s1 and not has_s2 and gpu.get("available"):
+        s1g = gpu
+        has_s1 = True
+
+    cc = snap.get("cluster_cpu") or {}
+    s1c = cc.get("s1") or {}
+    s2c = cc.get("s2") or {}
+    local_cpu = snap.get("cpu") or {}
+    has_c1 = bool(s1c.get("available") or ("util_pct" in s1c) or ("temp_c" in s1c))
+    has_c2 = bool(s2c.get("available") or ("util_pct" in s2c) or ("temp_c" in s2c))
+    if not has_c1 and not has_c2 and local_cpu.get("available"):
+        s1c = local_cpu
+        has_c1 = True
+
+    rdma = snap.get("rdma") or []
+    r0 = (float(rdma[0].get("rx_mbs", 0.0)) + float(rdma[0].get("tx_mbs", 0.0))) if len(rdma) > 0 else 0.0
+    r1 = (float(rdma[1].get("rx_mbs", 0.0)) + float(rdma[1].get("tx_mbs", 0.0))) if len(rdma) > 1 else 0.0
+
+    mem = snap.get("memory") or {}
+    cm = snap.get("cluster_memory") or {}
+    comb = cm.get("combined") or mem
+
+    return {
+        "tps": [float(wg.get("live_tps") or 0.0), float(wg.get("decode_tps") or 0.0)],
+        "gpu": [
+            float(s1g.get("util_pct", 0.0)) if has_s1 else 0.0,
+            float(s2g.get("util_pct", 0.0)) if has_s2 else 0.0,
+            float(s1g.get("temp_c", 0.0)) if has_s1 else 0.0,
+            float(s2g.get("temp_c", 0.0)) if has_s2 else 0.0,
+            float(s1c.get("util_pct", 0.0)) if has_c1 else 0.0,
+            float(s2c.get("util_pct", 0.0)) if has_c2 else 0.0,
+            float(s1c.get("temp_c", 0.0)) if has_c1 else 0.0,
+            float(s2c.get("temp_c", 0.0)) if has_c2 else 0.0,
+        ],
+        "rdma": [r0, r1],
+        "mem": [
+            float(comb.get("used_gib", mem.get("used_gib", 0.0)) or 0.0),
+            float(wg.get("kv_tokens") or 0.0) / 1000.0,
+        ],
+    }
+
+
+def _default_pdf_path(
+    snap: dict,
+    now_dt: datetime | None = None,
+    out_dir: Path | None = None,
+) -> tuple[str, str]:
+    """Return (default_pdf_path, formatted_captured_at) shared by GUI and TUI PDF export."""
+    dt = now_dt or datetime.now().astimezone()
+    captured_at = dt.strftime("%Y-%m-%d %H:%M:%S %Z")
+    wg = snap.get("warpgrid") or {}
+    model_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(wg.get("model") or "cluster")).strip("-") or "cluster"
+    target_dir = out_dir if out_dir is not None else (Path.home() / "Downloads")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    out_path = str(target_dir / f"spark-telemetry-{model_slug}-{dt.strftime('%Y%m%d-%H%M%S')}.pdf")
+    return out_path, captured_at
+
+
+def _freeze_rows_with_traces(recent_rows: list[dict], live_active_rec: dict | None = None) -> list[dict]:
+    """Freeze recent inference rows + active live request and enrich with full gateway traces."""
+    rows_src = [dict(r) for r in (recent_rows or [])]
+    if live_active_rec:
+        lrid = live_active_rec.get("req_id")
+        if lrid and not any(r.get("req_id") == lrid for r in rows_src):
+            rows_src.insert(0, dict(live_active_rec))
+    key = _read_key()
+    hdrs = {"Authorization": f"Bearer {key}"} if key else {}
+    gw_base = _gateway_url()
+    enriched: list[dict] = []
+    for r in rows_src:
+        rid = r.get("req_id")
+        if rid and not r.get("prompt_full"):
+            try:
+                req = urllib.request.Request(f"{gw_base}/spark/trace/{rid}", headers=hdrs)
+                with urllib.request.urlopen(req, timeout=0.5) as resp:
+                    full = json.loads(resp.read().decode("utf-8")).get("trace")
+                    if isinstance(full, dict):
+                        prev_tot = float(r.get("total_s") or 0.0)
+                        merged = {**r, **full}
+                        if float(merged.get("total_s") or 0.0) <= 0.0 and prev_tot > 0.0:
+                            merged["total_s"] = prev_tot
+                        r = merged
+            except Exception:
+                pass
+        enriched.append(r)
+    return enriched
+
+
+def _export_pdf_via_subprocess(
+    snap: dict,
+    out_path: str,
+    history: list[dict] | None = None,
+    rows: list[dict] | None = None,
+    captured_at: str | None = None,
+    hostname: str | None = None,
+    timeout: float = 45.0,
+) -> tuple[bool, str]:
+    """Render the GUI-identical multi-page PDF in an isolated headless PyQt5 offscreen subprocess."""
+    out_file = Path(out_path).expanduser()
+    if not str(out_file).lower().endswith(".pdf"):
+        out_file = Path(str(out_file) + ".pdf")
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    final_path = str(out_file)
+
+    payload = {
+        "snap": snap,
+        "history": list(history or []),
+        "rows": list(rows or []),
+        "captured_at": captured_at or datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z"),
+        "hostname": hostname or snap.get("host") or socket.gethostname().split(".")[0],
+    }
+    env = os.environ.copy()
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    env.pop("DISPLAY", None)
+    env.pop("WAYLAND_DISPLAY", None)
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--_render-pdf-worker", final_path]
+    if _GATEWAY_URL_OVERRIDE:
+        cmd.extend(["--gateway-url", _GATEWAY_URL_OVERRIDE])
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=json.dumps(payload).encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"PDF render timed out after {int(timeout)}s"
+    except Exception as exc:
+        return False, str(exc)
+
+    if proc.returncode != 0:
+        combined = proc.stderr.decode("utf-8", errors="replace") + "\n" + proc.stdout.decode("utf-8", errors="replace")
+        err_lines = [ln.strip() for ln in combined.splitlines() if ln.strip() and "propagateSizeHints" not in ln]
+        return False, (err_lines[-1] if err_lines else f"PDF worker exited with code {proc.returncode}")
+    if not out_file.is_file() or out_file.stat().st_size == 0:
+        return False, "PDF worker exited without creating output file"
+    return True, final_path
+
+
 class TuiState:
     """Holds rolling sparkline history, interactive selection, Request Inspector, Stack & spark-switch state."""
 
@@ -2068,14 +2219,19 @@ class TuiState:
         self.switch_busy: bool = False
         self.switch_target: str = ""
         self.switch_started_ts: float = 0.0
+        self.pdf_busy: bool = False
+        self.pdf_started_ts: float = 0.0
+        self.pdf_last_path: str = ""
         self.banner_msg: str = ""
         self.banner_kind: str = "info"  # info | ok | warn | err
         self.banner_until: float = 0.0
+        self._dirty: bool = False
         self.tps_hist: deque[float] = deque(maxlen=90)
         self.s1_util_hist: deque[float] = deque(maxlen=90)
         self.s2_util_hist: deque[float] = deque(maxlen=90)
         self.power_hist: deque[float] = deque(maxlen=90)
         self.rdma_hist: deque[float] = deque(maxlen=90)
+        self.graph_hist: deque[dict[str, list[float]]] = deque(maxlen=300)
         self._lock = threading.Lock()
 
     def set_banner(self, msg: str, kind: str = "info", ttl: float = 12.0) -> None:
@@ -2083,12 +2239,22 @@ class TuiState:
             self.banner_msg = msg
             self.banner_kind = kind
             self.banner_until = time.monotonic() + ttl
+            self._dirty = True
+
+    def consume_dirty(self) -> bool:
+        with self._lock:
+            was = self._dirty
+            self._dirty = False
+            return was
 
     def active_banner(self) -> tuple[str, str]:
         with self._lock:
             if self.switch_busy:
                 el = max(0, int(time.monotonic() - self.switch_started_ts))
                 return (f"Switching cluster to {self.switch_target}... ({el}s elapsed — non-interruptive)", "warn")
+            if self.pdf_busy:
+                el = max(0, int(time.monotonic() - self.pdf_started_ts))
+                return (f"Exporting GUI-style PDF report... ({el}s)", "warn")
             if self.banner_msg and time.monotonic() < self.banner_until:
                 return (self.banner_msg, self.banner_kind)
             return ("", "info")
@@ -2112,6 +2278,55 @@ class TuiState:
         self.power_hist.append(tot_w)
         rdma_tot = sum(float(r.get("rx_mbs", 0.0)) + float(r.get("tx_mbs", 0.0)) for r in (snap.get("rdma") or []))
         self.rdma_hist.append(rdma_tot)
+        self.graph_hist.append(_extract_graph_points(snap))
+
+    def trigger_pdf_export(self, snap: dict, out_path: str | None = None) -> None:
+        with self._lock:
+            if self.pdf_busy:
+                return
+            self.pdf_busy = True
+            self.pdf_started_ts = time.monotonic()
+            self._dirty = True
+            hist_copy = [dict(pt) for pt in self.graph_hist]
+
+        snap_copy = json.loads(json.dumps(snap))
+        now_dt = datetime.now().astimezone()
+        if out_path:
+            target_path = str(Path(out_path).expanduser())
+            if not target_path.lower().endswith(".pdf"):
+                target_path += ".pdf"
+            captured_at = now_dt.strftime("%Y-%m-%d %H:%M:%S %Z")
+        else:
+            target_path, captured_at = _default_pdf_path(snap_copy, now_dt=now_dt)
+
+        def _worker():
+            try:
+                recent_all = list(snap_copy.get("recent") or [])
+                live_rec = next((r for r in recent_all if r.get("finish") == "streaming"), None)
+                frozen_rows = _freeze_rows_with_traces(recent_all[:10], live_active_rec=live_rec)
+                ok, res = _export_pdf_via_subprocess(
+                    snap_copy,
+                    target_path,
+                    history=hist_copy,
+                    rows=frozen_rows,
+                    captured_at=captured_at,
+                    hostname=snap_copy.get("host"),
+                )
+            except Exception as exc:
+                ok, res, frozen_rows = False, str(exc), []
+            with self._lock:
+                self.pdf_busy = False
+                if ok:
+                    self.pdf_last_path = res
+                self._dirty = True
+            if ok:
+                home_s = str(Path.home())
+                disp = ("~" + res[len(home_s):]) if res.startswith(home_s + "/") else res
+                self.set_banner(f"PDF saved: {disp} ({len(frozen_rows)} req row(s))", "ok", ttl=16.0)
+            else:
+                self.set_banner(f"PDF export failed: {res}", "err", ttl=18.0)
+
+        threading.Thread(target=_worker, name="tui-pdf-export", daemon=True).start()
 
     def refresh_env(self, collector: TelemetryCollector | None = None, force: bool = False) -> None:
         path = "/spark/env?refresh=1" if force else "/spark/env"
@@ -2571,7 +2786,9 @@ def _build_env_view(snap: dict, state: TuiState | None = None, width: int = 140)
     items.append(Panel(ntab, title="[bold]Cluster Host Stack (Driver, CUDA, OS & Fabric)[/]", border_style="blue"))
 
     if state is not None:
+        pdf_busy = bool(state.pdf_busy)
         items.append(_build_key_legend([
+            ("s", "Saving…" if pdf_busy else "Save PDF", "yellow" if pdf_busy else "green"),
             ("r", "Force Refresh", "cyan"),
             ("e / Esc", "Back to Dashboard", "bright_cyan"),
             ("q", "Quit", "red"),
@@ -2580,6 +2797,7 @@ def _build_env_view(snap: dict, state: TuiState | None = None, width: int = 140)
         items.append(_build_key_legend([
             ("e", "CUDA/Stack", "bright_cyan"),
             ("m", "Switch Model", "yellow"),
+            ("s", "Save PDF", "green"),
             ("Enter", "Inspect Prompt", "cyan"),
             ("q", "Quit", "red"),
         ], prefix="Live TUI Keys"))
@@ -2920,11 +3138,13 @@ def build_rich_view(snap: dict, state: TuiState | None = None, width: int = 140,
 
     cmode = "Full" if compact else "Compact"
     paused = bool(state.paused) if state is not None else False
+    pdf_busy = bool(state.pdf_busy) if state is not None else False
     items.append(_build_key_legend([
         ("↑/↓", "Select Req", "cyan"),
         ("Enter", "Inspect Prompt", "cyan"),
         ("m", "Switch Model", "yellow"),
         ("e", "CUDA/Stack", "bright_cyan"),
+        ("s", "Saving…" if pdf_busy else "Save PDF", "yellow" if pdf_busy else "green"),
         ("c", f"{cmode} View", "cyan"),
         ("p", "Resume" if paused else "Pause", "yellow" if paused else "cyan"),
         ("r", "Refresh", "cyan"),
@@ -3040,6 +3260,8 @@ def run_cli(collector: TelemetryCollector, once: bool, interval: float, compact:
                         elif key in ("e", "E", "v", "V"):
                             state.refresh_env(collector=collector, force=False)
                             state.mode = "env"
+                        elif key in ("s", "S"):
+                            state.trigger_pdf_export(snap)
                         elif key in ("c", "C"):
                             cur_c = state.compact_override if state.compact_override is not None else (console.size.width < 114)
                             state.compact_override = not cur_c
@@ -3071,7 +3293,9 @@ def run_cli(collector: TelemetryCollector, once: bool, interval: float, compact:
                         elif key in ("ESC", "m", "M", "b", "B"):
                             state.mode = "main"
                     elif state.mode == "env":
-                        if key in ("r", "R"):
+                        if key in ("s", "S"):
+                            state.trigger_pdf_export(snap)
+                        elif key in ("r", "R"):
                             state.refresh_env(collector=collector, force=True)
                         elif key in ("ESC", "e", "E", "v", "V", "b", "B"):
                             state.mode = "main"
@@ -3083,6 +3307,8 @@ def run_cli(collector: TelemetryCollector, once: bool, interval: float, compact:
                     if state.mode == "switch":
                         state.refresh_switch_catalog()
                     last_sample = now
+                    need_render = True
+                if state.consume_dirty() or state.pdf_busy or state.switch_busy:
                     need_render = True
 
                 if need_render:
@@ -3101,7 +3327,7 @@ def run_cli(collector: TelemetryCollector, once: bool, interval: float, compact:
 # ============================================================================
 # GUI MODE (PyQt5 — Dark Obsidian Glass Theme + Smooth Anti-Aliased Graphs)
 # ============================================================================
-def run_gui(collector: TelemetryCollector, interval: float):
+def _build_gui_components():
     try:
         from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal, QPoint, QPointF, QRect, QRectF
         from PyQt5.QtGui import (
@@ -3114,7 +3340,7 @@ def run_gui(collector: TelemetryCollector, interval: float):
             QPushButton, QScrollArea, QSizePolicy, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
         )
     except ImportError as e:
-        sys.exit(f"PyQt5 is required for --gui ({e}). Use CLI mode without --gui.")
+        raise ImportError(f"PyQt5 is required for --gui and PDF export ({e}).") from e
 
     def _clip_text(text: str, limit: int) -> str:
         s = str(text or "").strip()
@@ -3194,9 +3420,13 @@ def run_gui(collector: TelemetryCollector, interval: float):
                 f_foot = QFont("Monospace")
                 f_foot.setPointSize(7)
                 painter.setFont(f_foot)
+                fm_foot = painter.fontMetrics()
                 foot_rect = QRect(margin_x, ph - footer_h + pt(3), content_w, footer_h - pt(4))
-                painter.drawText(foot_rect, Qt.AlignLeft | Qt.AlignVCenter, footer_text)
                 right_txt = f"Page {page_num}" + (f"  ·  {extra_right}" if extra_right else "")
+                right_w = fm_foot.horizontalAdvance(right_txt)
+                left_max_w = max(pt(80), content_w - right_w - pt(16))
+                left_txt = fm_foot.elidedText(footer_text, Qt.ElideRight, left_max_w)
+                painter.drawText(QRect(margin_x, foot_rect.y(), left_max_w, foot_rect.height()), Qt.AlignLeft | Qt.AlignVCenter, left_txt)
                 painter.drawText(foot_rect, Qt.AlignRight | Qt.AlignVCenter, right_txt)
 
             # ---- PAGE 1: Frozen Full-Layout Dashboard Snapshot ----
@@ -3256,12 +3486,16 @@ def run_gui(collector: TelemetryCollector, interval: float):
                 painter.setFont(f_title)
                 painter.setPen(QColor("#f8fafc"))
                 hdr_txt = "EXPANDED INFERENCE & TOOL-CALL ACTIVITY" + (" (CONT.)" if continued else "")
-                painter.drawText(QRect(margin_x + pt(9), top_y - pt(1), int(content_w * 0.62), pt(18)), Qt.AlignLeft | Qt.AlignVCenter, hdr_txt)
+                title_w = min(int(content_w * 0.50), painter.fontMetrics().horizontalAdvance(hdr_txt) + pt(12))
+                painter.drawText(QRect(margin_x + pt(9), top_y - pt(1), title_w, pt(18)), Qt.AlignLeft | Qt.AlignVCenter, hdr_txt)
 
                 painter.setFont(f_sub)
                 painter.setPen(QColor("#94a3b8"))
-                meta_txt = f"{len(rows_list)} request(s)" + (f"  ·  {header_meta}" if header_meta else "")
-                painter.drawText(QRect(margin_x, top_y, content_w, pt(16)), Qt.AlignRight | Qt.AlignVCenter, meta_txt)
+                meta_raw = f"{len(rows_list)} request(s)" + (f"  ·  {header_meta}" if header_meta else "")
+                meta_x = margin_x + pt(9) + title_w + pt(12)
+                meta_w = max(pt(80), (margin_x + content_w) - meta_x)
+                meta_txt = painter.fontMetrics().elidedText(meta_raw, Qt.ElideRight, meta_w)
+                painter.drawText(QRect(meta_x, top_y, meta_w, pt(16)), Qt.AlignRight | Qt.AlignVCenter, meta_txt)
 
                 line_y = top_y + pt(20)
                 painter.setPen(QColor("#1e293b"))
@@ -5076,10 +5310,11 @@ def run_gui(collector: TelemetryCollector, interval: float):
             self.lbl_meta.setText(f"Collected: {env.get('collected_at') or '—'}  ·  Endpoint: {_gateway_url()}/spark/env")
 
     class MainWindow(QMainWindow):
-        def __init__(self, col: TelemetryCollector, sec: float):
+        def __init__(self, col: TelemetryCollector | None, sec: float, start_worker: bool = True, hostname: str | None = None):
             super().__init__()
-            self.setWindowTitle(f"DGX Spark Cluster Telemetry — {col.hostname}")
-            self._hostname = col.hostname
+            host_label = (col.hostname if col is not None else (hostname or socket.gethostname().split(".")[0]))
+            self.setWindowTitle(f"DGX Spark Cluster Telemetry — {host_label}")
+            self._hostname = host_label
             self.resize(1380, 880)
             self._gw_models_populated = False
             self._action_worker: GatewayActionWorker | None = None
@@ -5130,7 +5365,7 @@ def run_gui(collector: TelemetryCollector, interval: float):
             hdr.setSpacing(8)
             title_lbl = QLabel("⚡ DGX SPARK")
             title_lbl.setStyleSheet("color: #76b900; font-size: 16px; font-weight: 800; letter-spacing: 1px;")
-            self.lbl_host = QLabel(f" {col.hostname} ")
+            self.lbl_host = QLabel(f" {self._hostname} ")
             self.lbl_host.setStyleSheet("background: #172334; color: #38bdf8; border-radius: 6px; padding: 4px 8px; font-weight: 700; font-size: 11px;")
             self.lbl_status = QLabel("● CONNECTING")
             self.lbl_status.setStyleSheet("background: #1e293b; color: #fbbf24; border-radius: 6px; padding: 4px 9px; font-weight: 700; font-size: 11px;")
@@ -5385,10 +5620,13 @@ def run_gui(collector: TelemetryCollector, interval: float):
             bot.addWidget(right_card, stretch=6)
             root.addLayout(bot, stretch=2)
 
-            self.worker = PollWorker(col, sec)
-            self.worker.updated.connect(self._on_update)
-            self.worker.start()
             self._collector = col
+            if start_worker and col is not None:
+                self.worker = PollWorker(col, sec)
+                self.worker.updated.connect(self._on_update)
+                self.worker.start()
+            else:
+                self.worker = None
 
         def _on_open_stack(self):
             env_data = (self._last_snap or {}).get("env") or {}
@@ -5454,31 +5692,7 @@ def run_gui(collector: TelemetryCollector, interval: float):
             self._guide_popover.show_anchored(anchor)
 
         def _freeze_rows_with_traces(self) -> list[dict]:
-            rows_src = [dict(r) for r in self._recent_rows]
-            if self._live_active_rec:
-                lrid = self._live_active_rec.get("req_id")
-                if lrid and not any(r.get("req_id") == lrid for r in rows_src):
-                    rows_src.insert(0, dict(self._live_active_rec))
-            key = _read_key()
-            hdrs = {"Authorization": f"Bearer {key}"} if key else {}
-            enriched: list[dict] = []
-            for r in rows_src:
-                rid = r.get("req_id")
-                if rid and not r.get("prompt_full"):
-                    try:
-                        req = urllib.request.Request(f"{_gateway_url()}/spark/trace/{rid}", headers=hdrs)
-                        with urllib.request.urlopen(req, timeout=0.5) as resp:
-                            full = json.loads(resp.read().decode("utf-8")).get("trace")
-                            if isinstance(full, dict):
-                                prev_tot = float(r.get("total_s") or 0.0)
-                                merged = {**r, **full}
-                                if float(merged.get("total_s") or 0.0) <= 0.0 and prev_tot > 0.0:
-                                    merged["total_s"] = prev_tot
-                                r = merged
-                    except Exception:
-                        pass
-                enriched.append(r)
-            return enriched
+            return _freeze_rows_with_traces(self._recent_rows, live_active_rec=self._live_active_rec)
 
         def _capture_to_pdf(
             self,
@@ -5503,13 +5717,7 @@ def run_gui(collector: TelemetryCollector, interval: float):
             # Freeze exact full-layout frame AND full expanded inference traces at the millisecond of button depression
             frozen_pix = self.grab()
             frozen_rows = self._freeze_rows_with_traces()
-            now_dt = datetime.now().astimezone()
-            captured_at = now_dt.strftime("%Y-%m-%d %H:%M:%S %Z")
-            wg = (self._last_snap.get("warpgrid") or {})
-            model_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(wg.get("model") or "cluster")).strip("-")
-            default_dir = Path.home() / "Downloads"
-            default_dir.mkdir(parents=True, exist_ok=True)
-            default_file = str(default_dir / f"spark-telemetry-{model_slug}-{now_dt.strftime('%Y%m%d-%H%M%S')}.pdf")
+            default_file, captured_at = _default_pdf_path(self._last_snap)
 
             out_path, _ = QFileDialog.getSaveFileName(
                 self,
@@ -5574,7 +5782,7 @@ def run_gui(collector: TelemetryCollector, interval: float):
                 self.lbl_idle.setText(msg[:28])
                 self.lbl_idle.setStyleSheet("background: #3a1414; color: #fca5a5; border: 1px solid #7f1d1d; border-radius: 6px; padding: 4px 8px; font-size: 10px; font-weight: 700;")
 
-        def _on_update(self, s: dict):
+        def _on_update(self, s: dict, push_graphs: bool = True):
             self._last_snap = s
             wg = s["warpgrid"]
             gpu = s["gpu"]
@@ -5772,21 +5980,12 @@ def run_gui(collector: TelemetryCollector, interval: float):
                 )
 
             # Graphs
-            self.g_tps.push([wg["live_tps"], wg["decode_tps"]])
-            self.g_gpu.push([
-                float(s1g.get("util_pct", 0.0)) if has_s1 else 0.0,
-                float(s2g.get("util_pct", 0.0)) if has_s2 else 0.0,
-                float(s1g.get("temp_c", 0.0)) if has_s1 else 0.0,
-                float(s2g.get("temp_c", 0.0)) if has_s2 else 0.0,
-                float(s1c.get("util_pct", 0.0)) if has_c1 else 0.0,
-                float(s2c.get("util_pct", 0.0)) if has_c2 else 0.0,
-                float(s1c.get("temp_c", 0.0)) if has_c1 else 0.0,
-                float(s2c.get("temp_c", 0.0)) if has_c2 else 0.0,
-            ])
-            r0 = (rdma[0]["rx_mbs"] + rdma[0]["tx_mbs"]) if len(rdma) > 0 else 0.0
-            r1 = (rdma[1]["rx_mbs"] + rdma[1]["tx_mbs"]) if len(rdma) > 1 else 0.0
-            self.g_rdma.push([r0, r1])
-            self.g_mem.push([comb.get("used_gib", mem.get("used_gib", 0.0)), wg["kv_tokens"] / 1000.0])
+            if push_graphs:
+                pts = _extract_graph_points(s)
+                self.g_tps.push(pts["tps"])
+                self.g_gpu.push(pts["gpu"])
+                self.g_rdma.push(pts["rdma"])
+                self.g_mem.push(pts["mem"])
 
             # Bottom left status
             rdma_lines = []
@@ -5929,13 +6128,129 @@ def run_gui(collector: TelemetryCollector, interval: float):
                     self.tbl.setItem(row, col_i, item)
 
         def closeEvent(self, event):
-            self.worker.stop()
+            if self.worker is not None:
+                self.worker.stop()
             super().closeEvent(event)
 
+    return QApplication, MainWindow, export_report_to_pdf
+
+
+def run_gui(collector: TelemetryCollector, interval: float):
+    try:
+        QApplication, MainWindow, _ = _build_gui_components()
+    except ImportError as e:
+        sys.exit(f"{e} Use CLI mode without --gui.")
     app = QApplication(sys.argv)
     win = MainWindow(collector, interval)
     win.show()
     sys.exit(app.exec_())
+
+
+def render_gui_pdf_offscreen(
+    snap: dict,
+    out_path: str,
+    history: list[dict] | None = None,
+    rows: list[dict] | None = None,
+    captured_at: str | None = None,
+    hostname: str | None = None,
+) -> str:
+    """Render the exact GUI multi-page PDF headlessly using QT_QPA_PLATFORM=offscreen."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    QApplication, MainWindow, _ = _build_gui_components()
+    out_file = Path(out_path).expanduser()
+    if not str(out_file).lower().endswith(".pdf"):
+        out_file = Path(str(out_file) + ".pdf")
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    final_path = str(out_file)
+
+    app = QApplication.instance() or QApplication(["spark-telemetry"])
+    host = hostname or snap.get("host") or socket.gethostname().split(".")[0]
+    win = MainWindow(None, 1.0, start_worker=False, hostname=host)
+    hist_list = list(history or [])
+    if len(hist_list) > 60:
+        win.cmb_window.setCurrentText("5m")
+    for pt in hist_list:
+        if isinstance(pt, dict):
+            if pt.get("tps"):
+                win.g_tps.push(pt["tps"])
+            if pt.get("gpu"):
+                win.g_gpu.push(pt["gpu"])
+            if pt.get("rdma"):
+                win.g_rdma.push(pt["rdma"])
+            if pt.get("mem"):
+                win.g_mem.push(pt["mem"])
+
+    win._on_update(snap, push_graphs=(not hist_list))
+    win.resize(1380, 880)
+    win.show()
+    app.processEvents()
+    win.repaint()
+    app.processEvents()
+    frozen_pix = win.grab()
+
+    if rows is None:
+        recent_all = list(snap.get("recent") or [])
+        live_rec = next((r for r in recent_all if r.get("finish") == "streaming"), None)
+        frozen_rows = _freeze_rows_with_traces(recent_all[:10], live_active_rec=live_rec)
+    else:
+        frozen_rows = list(rows)
+
+    win._capture_to_pdf(
+        final_path,
+        frozen_pix=frozen_pix,
+        captured_at=captured_at,
+        frozen_rows=frozen_rows,
+    )
+    win.close()
+    app.processEvents()
+    return final_path
+
+
+def _run_pdf_worker(out_path: str) -> None:
+    raw = sys.stdin.read()
+    if not raw.strip():
+        sys.exit("PDF worker received empty payload on stdin.")
+    payload = json.loads(raw)
+    render_gui_pdf_offscreen(
+        snap=payload.get("snap") or {},
+        out_path=out_path,
+        history=payload.get("history") or [],
+        rows=payload.get("rows"),
+        captured_at=payload.get("captured_at"),
+        hostname=payload.get("hostname"),
+    )
+
+
+def run_pdf_oneshot(collector: TelemetryCollector, out_path: str | None = None) -> str:
+    """Collect a warm dual-sample telemetry snapshot and export the GUI-style PDF headlessly."""
+    s1 = collector.sample()
+    h1 = _extract_graph_points(s1)
+    time.sleep(0.5)
+    s2 = collector.sample()
+    h2 = _extract_graph_points(s2)
+    now_dt = datetime.now().astimezone()
+    if out_path:
+        target_path = str(Path(out_path).expanduser())
+        if not target_path.lower().endswith(".pdf"):
+            target_path += ".pdf"
+        captured_at = now_dt.strftime("%Y-%m-%d %H:%M:%S %Z")
+    else:
+        target_path, captured_at = _default_pdf_path(s2, now_dt=now_dt)
+    recent_all = list(s2.get("recent") or [])
+    live_rec = next((r for r in recent_all if r.get("finish") == "streaming"), None)
+    frozen_rows = _freeze_rows_with_traces(recent_all[:10], live_active_rec=live_rec)
+    ok, res = _export_pdf_via_subprocess(
+        s2,
+        target_path,
+        history=[h1, h2],
+        rows=frozen_rows,
+        captured_at=captured_at,
+        hostname=s2.get("host"),
+    )
+    if not ok:
+        sys.exit(f"PDF export failed: {res}")
+    print(f"Saved PDF: {res} ({len(frozen_rows)} req row(s))")
+    return res
 
 
 def main():
@@ -5945,6 +6260,8 @@ def main():
     p.add_argument("--once", action="store_true", help="Print a single snapshot in terminal and exit")
     p.add_argument("--env", action="store_true", help="Print cluster CUDA, driver, and per-model runtime versions and exit")
     p.add_argument("--json", action="store_true", help="Output a single JSON telemetry snapshot and exit")
+    p.add_argument("--pdf", nargs="?", const="", default=None, metavar="PATH", help="Export GUI-style multi-page PDF snapshot headlessly and exit (optional output path)")
+    p.add_argument("--_render-pdf-worker", dest="render_pdf_worker", type=str, default=None, help=argparse.SUPPRESS)
     p.add_argument("--interval", type=float, default=1.0, help="Refresh interval in seconds (default: 1.0)")
     p.add_argument("--url", type=str, default=None, help="Explicit inference backend/metrics URL (auto-discovers local ports if omitted)")
     p.add_argument("--gateway-url", type=str, default=None, help="Explicit spark-gateway URL (overrides SPARK_GATEWAY_URL / cluster.env)")
@@ -5956,11 +6273,17 @@ def main():
     if args.gateway_url:
         _GATEWAY_URL_OVERRIDE = args.gateway_url.rstrip("/")
 
+    if args.render_pdf_worker:
+        _run_pdf_worker(args.render_pdf_worker)
+        return
+
     collector = TelemetryCollector(explicit_url=args.url)
     if args.json:
         collector.sample()
         time.sleep(0.3)
         print(json.dumps(collector.sample(), indent=2))
+    elif args.pdf is not None:
+        run_pdf_oneshot(collector, out_path=(args.pdf or None))
     elif args.gui:
         run_gui(collector, max(0.5, args.interval))
     else:

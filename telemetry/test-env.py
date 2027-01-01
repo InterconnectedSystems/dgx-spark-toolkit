@@ -276,6 +276,153 @@ def test_cpu_tracker_and_temp_reader():
     print("PASS 8: CpuUsageTracker, peer S1 vitals parser, uptime resolver, and default compact TUI verified")
 
 
+def test_tui_pdf_export_and_button():
+    import tempfile
+    from datetime import datetime
+    from rich.console import Console
+
+    tel = _load_telemetry_module()
+    fake_snap = {
+        "host": "node-1",
+        "timestamp": "16:25:00",
+        "warpgrid": {
+            "online": True,
+            "endpoint": "http://127.0.0.1:4000",
+            "model": "DeepSeek-V4.1-Flash-1214-Lossless",
+            "engine": "ds41fast",
+            "context_length": 1048576,
+            "uptime_s": 3665.0,
+            "decode_tps": 54.2,
+            "live_tps": 58.6,
+            "prefill_tps": 2850.0,
+            "itl_ms": 17.1,
+            "ttft_p50_ms": 420.0,
+            "ttft_avg_ms": 480.0,
+            "queue_wait_ms": 0.0,
+            "active_slots": 1,
+            "max_slots": 4,
+            "pending": 0,
+            "requests_total": 12,
+            "preemptions": 0,
+            "kv_pct": 18.5,
+            "kv_tokens": 194000,
+            "kv_cap": 1048576,
+            "spec_mean_a": 3.45,
+            "spec_accept_pct": 78.2,
+            "spec_pos_rates": [92.0, 81.0, 68.0, 52.0],
+            "prefix_hit_pct": 84.0,
+            "prefix_hit_tokens": 120000,
+            "prompt_tokens_total": 142850,
+            "gen_tokens_total": 8420,
+            "runtime": {"engine": "ds41fast", "weight_format": "ds41-fast Lossless (NVMe)", "kv_format": "VMM KV Pool"},
+        },
+        "gpu": {"available": True, "name": "NVIDIA GB10", "util_pct": 94.0, "temp_c": 71.0, "power_w": 52.5, "clock_mhz": 2480.0, "pstate": "P0"},
+        "cluster_gpu": {
+            "s1": {"util_pct": 94.0, "temp_c": 71.0, "power_w": 52.5, "clock_mhz": 2480.0},
+            "s2": {"util_pct": 92.0, "temp_c": 69.0, "power_w": 51.2, "clock_mhz": 2475.0},
+            "total_power_w": 103.7,
+            "tok_per_watt": 0.56,
+            "s1_throttled": False,
+            "s2_throttled": False,
+        },
+        "cpu": {"available": True, "util_pct": 18.0, "temp_c": 58.0},
+        "cluster_cpu": {
+            "s1": {"available": True, "util_pct": 18.0, "temp_c": 58.0},
+            "s2": {"available": True, "util_pct": 15.0, "temp_c": 56.0},
+        },
+        "memory": {"used_gib": 96.4, "total_gib": 121.7, "avail_gib": 25.3, "used_pct": 79.2, "swap_used_gib": 0.0, "swap_total_gib": 0.0, "swap_pct": 0.0},
+        "cluster_memory": {
+            "s1": {"used_gib": 96.4, "total_gib": 121.7, "avail_gib": 25.3, "used_pct": 79.2},
+            "s2": {"used_gib": 94.1, "total_gib": 121.7, "avail_gib": 27.6, "used_pct": 77.3},
+            "combined": {"used_gib": 190.5, "total_gib": 243.4, "avail_gib": 52.9, "used_pct": 78.3, "swap_used_gib": 0.0, "swap_total_gib": 0.0, "swap_pct": 0.0},
+        },
+        "disk": {"free_tb": 1.32, "total_tb": 3.64, "used_pct": 63.7},
+        "cluster_disk": {
+            "s1": {"free_tb": 1.32, "total_tb": 3.64, "used_pct": 63.7},
+            "s2": {"free_tb": 2.04, "total_tb": 3.64, "used_pct": 44.0},
+        },
+        "rdma": [
+            {"dev": "rocep1s0f0", "active": True, "rate": "200 Gb/sec", "rx_mbs": 1420.5, "tx_mbs": 1390.2, "errors": 0},
+            {"dev": "roceP2p1s0f0", "active": True, "rate": "200 Gb/sec", "rx_mbs": 1380.1, "tx_mbs": 1405.8, "errors": 0},
+        ],
+        "services": {"spark-gateway": "active", "caddy": "active"},
+        "queue_status": "Idle",
+        "gateway": {"state": "loaded", "active_model": "DeepSeek-V4.1-Flash-1214-Lossless", "active_leases": 1, "models": [{"id": "DeepSeek-V4.1-Flash-1214-Lossless"}]},
+        "prompt_stats": {"avg_prompt_tok": 11900, "avg_gen_tok": 702, "prompt_computed_tok": 22850, "prompt_cached_tok": 120000, "prefill_saved_s": 42.1, "prefill_tps": 2850.0, "avg_prefill_s": 0.42, "avg_e2e_s": 13.4, "io_ratio": "17:1", "tool_calls": 2},
+        "recent": [
+            {
+                "req_id": "req-test-001",
+                "time": "16:24:55",
+                "slot": 0,
+                "model": "DeepSeek-V4.1-Flash-1214-Lossless",
+                "endpoint": "/v1/chat/completions",
+                "prompt": 4096,
+                "cached": 3584,
+                "hit_pct": 87.5,
+                "gen": 256,
+                "ttft_ms": 380.0,
+                "tps": 56.4,
+                "prefill_tps": 2810.0,
+                "total_s": 4.92,
+                "mean_a": 3.5,
+                "turns": 2,
+                "tools": 1,
+                "finish": "stop",
+                "prompt_topic": "Verify TUI headless PDF export",
+                "prompt_full": "Verify that pressing s in the TUI exports the exact GUI multi-page PDF.",
+                "reasoning_text": "Checking Page 1 dashboard snapshot and Page 2 expanded trace card.",
+                "reasoning_chars": 64,
+                "output_text": "Headless offscreen PDF export verified cleanly.",
+                "output_chars": 47,
+                "tool_calls": [{"id": "call_1", "name": "verify_pdf", "arguments": "{\"pages\": 2}"}],
+                "available_tools": ["verify_pdf"],
+            }
+        ],
+    }
+
+    st = tel.TuiState(compact=True)
+    for delta in (0.0, 2.5, 4.0):
+        s_copy = dict(fake_snap)
+        s_copy["warpgrid"] = dict(fake_snap["warpgrid"], live_tps=54.0 + delta)
+        st.record(s_copy)
+    assert len(st.graph_hist) == 3
+    assert st.graph_hist[-1]["tps"][0] == 58.0
+    assert len(st.graph_hist[-1]["gpu"]) == 8
+
+    c = Console(record=True, width=160)
+    c.print(tel.build_rich_view(fake_snap, state=st, width=160, height=45))
+    txt = c.export_text()
+    for tok in (" s ", "Save PDF", " p ", "Pause", " q ", "Quit"):
+        assert tok in txt, f"Missing bottom legend token {tok!r} in main TUI view"
+
+    st.pdf_busy = True
+    c_busy = Console(record=True, width=160)
+    c_busy.print(tel.build_rich_view(fake_snap, state=st, width=160, height=45))
+    txt_busy = c_busy.export_text()
+    assert "Saving…" in txt_busy and "Exporting GUI-style PDF report" in txt_busy
+    st.pdf_busy = False
+
+    with tempfile.TemporaryDirectory() as td:
+        p_def, cap_ts = tel._default_pdf_path(fake_snap, now_dt=datetime(2027, 1, 1, 16, 30, 0), out_dir=Path(td))
+        assert p_def.endswith("spark-telemetry-DeepSeek-V4.1-Flash-1214-Lossless-20270101-163000.pdf")
+        assert "2027-01-01 16:30:00" in cap_ts
+
+        ok, res = tel._export_pdf_via_subprocess(
+            fake_snap,
+            p_def,
+            history=list(st.graph_hist),
+            rows=fake_snap["recent"],
+            captured_at=cap_ts,
+            hostname=fake_snap["host"],
+        )
+        assert ok, f"Offscreen PDF subprocess failed: {res}"
+        pdf_bytes = Path(res).read_bytes()
+        assert pdf_bytes.startswith(b"%PDF-"), "Output is not a valid PDF header"
+        assert len(pdf_bytes) > 15_000, f"PDF suspiciously small: {len(pdf_bytes)} bytes"
+        assert pdf_bytes.count(b"/Type /Page") >= 2, "Expected multi-page PDF (Page 1 dashboard + Page 2 trace)"
+    print("PASS 9: TUI 's Save PDF' bottom button, graph_hist, and headless multi-page PDF worker verified")
+
+
 def main():
     test_parse_nvidia_smi_header()
     test_parse_cuda_version_json()
@@ -285,7 +432,8 @@ def main():
     test_idle_gate_blocks_image_probe()
     test_tui_env_view_and_oneliner()
     test_cpu_tracker_and_temp_reader()
-    print("PASS all spark_env & telemetry stack unit tests (8/8).")
+    test_tui_pdf_export_and_button()
+    print("PASS all spark_env & telemetry stack unit tests (9/9).")
 
 
 if __name__ == "__main__":
